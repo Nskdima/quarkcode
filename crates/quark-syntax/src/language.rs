@@ -67,7 +67,8 @@ impl LanguageRegistry {
         }
     }
 
-    /// Initializes the built-in MVP grammars: Rust, Python, JSON, TOML, JavaScript.
+    /// Initializes the built-in grammars: Rust, Python, JSON, TOML, JavaScript,
+    /// TypeScript, TSX, HTML, CSS, C, C++, Go, and Bash.
     pub fn with_builtins() -> Result<Self, SyntaxError> {
         let mut reg = Self::new();
         reg.register(LanguageSpec::new(
@@ -94,6 +95,56 @@ impl LanguageRegistry {
             "javascript",
             tree_sitter_javascript::LANGUAGE.into(),
             tree_sitter_javascript::HIGHLIGHT_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "javascriptreact",
+            tree_sitter_javascript::LANGUAGE.into(),
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "typescriptreact",
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "html",
+            tree_sitter_html::LANGUAGE.into(),
+            tree_sitter_html::HIGHLIGHTS_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "xml",
+            tree_sitter_html::LANGUAGE.into(),
+            tree_sitter_html::HIGHLIGHTS_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "css",
+            tree_sitter_css::LANGUAGE.into(),
+            tree_sitter_css::HIGHLIGHTS_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "c",
+            tree_sitter_c::LANGUAGE.into(),
+            tree_sitter_c::HIGHLIGHT_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "cpp",
+            tree_sitter_cpp::LANGUAGE.into(),
+            tree_sitter_cpp::HIGHLIGHT_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "go",
+            tree_sitter_go::LANGUAGE.into(),
+            tree_sitter_go::HIGHLIGHTS_QUERY,
+        )?)?;
+        reg.register(LanguageSpec::new(
+            "shellscript",
+            tree_sitter_bash::LANGUAGE.into(),
+            tree_sitter_bash::HIGHLIGHT_QUERY,
         )?)?;
         Ok(reg)
     }

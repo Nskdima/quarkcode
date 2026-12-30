@@ -5,6 +5,7 @@
 
 pub mod buffer;
 pub mod commands;
+pub mod config;
 pub mod cursor;
 pub mod diagnostics;
 pub mod error;
@@ -17,6 +18,7 @@ pub mod workspace;
 
 pub use buffer::{Buffer, detect_language};
 pub use commands::{CommandRegistry, PaletteCommand};
+pub use config::EditorConfig;
 pub use cursor::{Cursor, EditRecord, UndoStack};
 pub use diagnostics::{Diagnostic, DiagnosticStore, Severity};
 pub use error::CoreError;

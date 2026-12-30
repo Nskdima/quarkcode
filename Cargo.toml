@@ -38,6 +38,13 @@ tree-sitter-python = "0.23"
 tree-sitter-json = "0.24"
 tree-sitter-toml-ng = "0.7"
 tree-sitter-javascript = "0.23"
+tree-sitter-html = "0.23"
+tree-sitter-css = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-c = "0.23"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-bash = "0.23"
 iced = { version = "0.13", features = ["canvas", "advanced", "tokio"] }
 rfd = "0.15"
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "macros", "time"] }
@@ -46,6 +53,7 @@ toml = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 dirs = "6"
+ureq = { version = "2", features = ["json"] }
 wasmtime = { version = "30", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
 
 [profile.dev.package."*"]

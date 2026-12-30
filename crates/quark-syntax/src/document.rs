@@ -241,4 +241,19 @@ fn third() { let c = 42; }
         assert!(has_keyword, "expected `fn` keyword in line 2 highlights");
         assert!(has_string, "expected Cyrillic string in line 2 highlights");
     }
+
+    #[test]
+    fn highlights_html_tags_and_attributes() {
+        let registry = LanguageRegistry::with_builtins().unwrap();
+        let source = "<div class=\"hero\">Привет, мир!</div>\n";
+        let buf = Buffer::from_str(DocumentId(3), source, "html");
+        let mut doc = SyntaxDocument::new(&registry, "html").unwrap();
+        doc.parse_full(&buf).unwrap();
+        let spans = doc.highlight_lines(&registry, &buf, 0, 1);
+        assert!(!spans.is_empty(), "expected non-empty HTML highlights");
+        assert!(
+            spans.iter().any(|s| s.token == SyntaxToken::String),
+            "expected attribute string highlight in HTML"
+        );
+    }
 }

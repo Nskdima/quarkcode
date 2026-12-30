@@ -149,6 +149,60 @@ impl PluginHost {
         Ok(self.installed.get(&id).expect("just inserted"))
     }
 
+    pub fn register_installed(&mut self, pkg: InstalledPlugin) {
+        self.installed.insert(pkg.manifest.id.clone(), pkg);
+    }
+
+    /// Scans `plugins_dir/<id>/<version>/` and registers all valid unpacked `.qkcode` plugins.
+    pub fn discover_installed(&mut self) -> Vec<String> {
+        let mut discovered = Vec::new();
+        let Ok(id_entries) = std::fs::read_dir(&self.plugins_dir) else {
+            return discovered;
+        };
+
+        for id_entry in id_entries.flatten() {
+            let id_path = id_entry.path();
+            if !id_path.is_dir() {
+                continue;
+            }
+            let Ok(ver_entries) = std::fs::read_dir(&id_path) else {
+                continue;
+            };
+            // Pick latest directory name lexicographically for each plugin id.
+            let mut versions: Vec<PathBuf> = ver_entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(ver_dir) = versions.pop() {
+                let manifest_path = ver_dir.join(crate::MANIFEST_FILE);
+                let Ok(src) = std::fs::read_to_string(&manifest_path) else {
+                    continue;
+                };
+                let Ok(manifest) = quark_plugin_api::PluginManifest::parse_toml(&src) else {
+                    continue;
+                };
+                let wasm_path = ver_dir.join(&manifest.entry);
+                if !wasm_path.is_file() {
+                    continue;
+                }
+                let id = manifest.id.clone();
+                self.installed.insert(
+                    id.clone(),
+                    InstalledPlugin {
+                        manifest,
+                        root_dir: ver_dir,
+                        wasm_path,
+                        sha256_hex: String::new(),
+                    },
+                );
+                discovered.push(id);
+            }
+        }
+        discovered
+    }
+
     pub fn load_stub(&mut self, plugin_id: &str) -> Result<Vec<PluginUiCommand>, PluginHostError> {
         let pkg = self
             .installed

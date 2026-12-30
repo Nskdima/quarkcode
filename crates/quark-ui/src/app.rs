@@ -15,18 +15,24 @@ use iced::{
     Vector, clipboard, event, time,
 };
 use quark_core::{
-    Buffer, CommandRegistry, Cursor, DiagnosticStore, DocumentId, EditRecord, FileNode,
-    PaletteCommand, Point, StatusBarItem, TabId, TabManager, Theme, UndoStack, Workspace,
+    Buffer, CommandRegistry, Cursor, DiagnosticStore, DocumentId, EditRecord, EditorConfig,
+    FileNode, PaletteCommand, Point, Severity, StatusBarItem, TabId, TabManager, Theme, UndoStack,
+    Workspace,
 };
 use quark_lsp::{LspClient, LspEvent, LspServerSpec};
 use quark_plugin_api::{PluginLspSpec, PluginUiCommand};
-use quark_plugin_host::PluginHost;
+use quark_plugin_host::{
+    CatalogEntry, DEFAULT_CATALOG_URL, PluginHost, default_plugins_dir, fetch_catalog,
+    install_from_catalog,
+};
 use quark_syntax::{LanguageRegistry, SyntaxDocument};
 use tokio::sync::mpsc;
 
 use crate::colors::{to_iced, to_iced_alpha};
 use crate::editor_view::EditorView;
+use crate::git_status::{GitSnapshot, query_git_snapshot};
 use crate::i18n::{Strings, UiLang};
+use crate::runner::{RunOutput, build_run_command, run_shell_command};
 use crate::text_utils::{
     file_badge, find_all_matches, next_char_boundary, next_word_boundary, prev_char_boundary,
     prev_word_boundary, word_range_at,
@@ -41,7 +47,16 @@ struct OpenDoc {
 
 const PALETTE_INPUT_ID: &str = "quark-palette-input";
 const FIND_INPUT_ID: &str = "quark-find-input";
+const GOTO_INPUT_ID: &str = "quark-goto-input";
+const TERMINAL_INPUT_ID: &str = "quark-terminal-input";
+const QUICK_OPEN_INPUT_ID: &str = "quark-quick-open-input";
+const PROJECT_SEARCH_INPUT_ID: &str = "quark-project-search-input";
+const NEW_ENTRY_INPUT_ID: &str = "quark-new-entry-input";
 const DEFAULT_VIEWPORT_ROWS: f32 = 28.0;
+
+fn config_file_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("QuarkCode").join("config.json"))
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -65,8 +80,48 @@ pub enum Message {
     TogglePlugins,
     InstallPluginDialog,
     UnloadPlugin(String),
+    ShowPluginsCatalog(bool),
+    LoadCatalog,
+    CatalogLoaded(Result<Vec<CatalogEntry>, String>),
+    InstallCatalogEntry(CatalogEntry),
+    CatalogInstalled(Result<quark_plugin_host::InstalledPlugin, String>),
     ToggleSettings,
     SetLanguage(UiLang),
+    SetTheme(String),
+    SetFontSize(f32),
+    ToggleGotoLine,
+    GotoQueryChanged(String),
+    GotoSubmit,
+    ToggleProblems,
+    JumpToDiagnostic {
+        uri: String,
+        line: u32,
+        column: u32,
+    },
+    ToggleTerminal,
+    TerminalInputChanged(String),
+    TerminalSubmit,
+    TerminalClear,
+    RunActiveFile,
+    CommandFinished(RunOutput),
+    ToggleQuickOpen,
+    QuickOpenQueryChanged(String),
+    ToggleProjectSearch,
+    ProjectSearchQueryChanged(String),
+    ProjectSearchSubmit,
+    JumpToProjectMatch {
+        path: PathBuf,
+        line: u32,
+    },
+    StartNewFile,
+    StartNewFolder,
+    NewEntryInputChanged(String),
+    NewEntrySubmit,
+    CancelNewEntry,
+    ConfirmCloseSave(TabId),
+    ConfirmCloseDiscard(TabId),
+    ConfirmCloseCancel,
+    GitUpdated(GitSnapshot),
     EditorClick {
         point: Point,
         click_count: u8,
@@ -84,6 +139,7 @@ pub enum Message {
 }
 
 pub struct QuarkApp {
+    theme_id: String,
     theme: Theme,
     registry: LanguageRegistry,
     workspace: Option<Workspace>,
@@ -103,7 +159,30 @@ pub struct QuarkApp {
     find_matches: Vec<(usize, usize)>,
     find_active_idx: Option<usize>,
     plugins_open: bool,
+    plugins_show_catalog: bool,
+    catalog_loading: bool,
+    catalog_error: Option<String>,
+    catalog_entries: Vec<CatalogEntry>,
     settings_open: bool,
+    goto_open: bool,
+    goto_query: String,
+    problems_open: bool,
+    terminal_open: bool,
+    terminal_focused: bool,
+    terminal_input: String,
+    terminal_log: String,
+    terminal_running: bool,
+    quick_open: bool,
+    quick_open_query: String,
+    quick_open_files: Vec<PathBuf>,
+    project_search_open: bool,
+    project_search_query: String,
+    project_search_results: Vec<(PathBuf, u32, String)>,
+    new_entry_mode: Option<bool>, // Some(true)=dir, Some(false)=file
+    new_entry_name: String,
+    pending_close_tab: Option<TabId>,
+    git: GitSnapshot,
+    font_size: f32,
     lang: UiLang,
     plugin_host: Option<PluginHost>,
     lsp_specs: Vec<LspServerSpec>,
@@ -116,12 +195,20 @@ pub struct QuarkApp {
 
 impl QuarkApp {
     pub fn new(initial_path: Option<PathBuf>) -> (Self, Task<Message>) {
-        let lang = UiLang::default();
+        let cfg = config_file_path()
+            .map(|p| EditorConfig::load_from_path(&p))
+            .unwrap_or_default();
+        let lang = if cfg.language.eq_ignore_ascii_case("en") {
+            UiLang::En
+        } else {
+            UiLang::Ru
+        };
         let mut commands = CommandRegistry::new();
         register_builtin_commands(&mut commands, lang);
 
         let mut app = Self {
-            theme: Theme::quark_dark(),
+            theme_id: cfg.theme.clone(),
+            theme: Theme::by_id(&cfg.theme),
             registry: LanguageRegistry::default(),
             workspace: None,
             expanded_dirs: HashSet::new(),
@@ -140,7 +227,30 @@ impl QuarkApp {
             find_matches: Vec::new(),
             find_active_idx: None,
             plugins_open: false,
+            plugins_show_catalog: false,
+            catalog_loading: false,
+            catalog_error: None,
+            catalog_entries: Vec::new(),
             settings_open: false,
+            goto_open: false,
+            goto_query: String::new(),
+            problems_open: false,
+            terminal_open: false,
+            terminal_focused: false,
+            terminal_input: String::new(),
+            terminal_log: String::new(),
+            terminal_running: false,
+            quick_open: false,
+            quick_open_query: String::new(),
+            quick_open_files: Vec::new(),
+            project_search_open: false,
+            project_search_query: String::new(),
+            project_search_results: Vec::new(),
+            new_entry_mode: None,
+            new_entry_name: String::new(),
+            pending_close_tab: None,
+            git: GitSnapshot::default(),
+            font_size: cfg.clamped_font_size(),
             lang,
             plugin_host: PluginHost::with_default_dir(),
             lsp_specs: Vec::new(),
@@ -158,6 +268,11 @@ impl QuarkApp {
                 app.open_file(path);
             }
         } else {
+            if let Some(last_ws) = cfg.last_workspace
+                && last_ws.is_dir()
+            {
+                app.workspace = Some(Workspace::open(last_ws));
+            }
             let doc_id = DocumentId::next();
             let welcome = "\
 // Добро пожаловать в QuarkCode!
@@ -196,6 +311,24 @@ fn main() {
                     undo: UndoStack::new(500),
                 },
             );
+        }
+
+        // Auto-load previously installed .qkcode plugins from cache dir.
+        let discovered: Vec<String> = app
+            .plugin_host
+            .as_mut()
+            .map(|h| h.discover_installed())
+            .unwrap_or_default();
+        for pid in discovered {
+            let loaded = app.plugin_host.as_mut().and_then(|h| h.load_plugin(&pid).ok());
+            if let Some((ui_cmds, lsp_specs)) = loaded {
+                app.apply_plugin_ui(ui_cmds);
+                app.register_plugin_lsp_specs(lsp_specs);
+            }
+        }
+
+        if let Some(root) = app.workspace.as_ref().map(|ws| ws.root().to_path_buf()) {
+            app.git = query_git_snapshot(&root);
         }
 
         (app, Task::none())
@@ -250,13 +383,133 @@ fn main() {
                 }
             }
             Message::CloseTab(id) => {
+                let is_dirty = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.dirty)
+                    .unwrap_or(false);
+                if is_dirty {
+                    self.pending_close_tab = Some(id);
+                } else if let Ok(tab) = self.tabs.close(id) {
+                    self.docs.remove(&tab.document_id);
+                    self.refresh_find_matches();
+                }
+            }
+            Message::ConfirmCloseSave(id) => {
+                self.pending_close_tab = None;
+                let _ = self.tabs.activate(id);
+                self.save_active_doc(false);
                 if let Ok(tab) = self.tabs.close(id) {
                     self.docs.remove(&tab.document_id);
                     self.refresh_find_matches();
                 }
             }
-            Message::SaveActive => self.save_active_doc(false),
-            Message::SaveActiveAs => self.save_active_doc(true),
+            Message::ConfirmCloseDiscard(id) => {
+                self.pending_close_tab = None;
+                if let Ok(tab) = self.tabs.close(id) {
+                    self.docs.remove(&tab.document_id);
+                    self.refresh_find_matches();
+                }
+            }
+            Message::ConfirmCloseCancel => {
+                self.pending_close_tab = None;
+            }
+            Message::GitUpdated(snap) => {
+                self.git = snap;
+            }
+            Message::ToggleQuickOpen => {
+                self.quick_open = !self.quick_open;
+                self.quick_open_query.clear();
+                if self.quick_open {
+                    self.palette_open = false;
+                    self.project_search_open = false;
+                    self.quick_open_files = self.collect_workspace_files();
+                    return text_input::focus(text_input::Id::new(QUICK_OPEN_INPUT_ID));
+                }
+            }
+            Message::QuickOpenQueryChanged(q) => {
+                self.quick_open_query = q;
+            }
+            Message::ToggleProjectSearch => {
+                self.project_search_open = !self.project_search_open;
+                if self.project_search_open {
+                    self.palette_open = false;
+                    self.quick_open = false;
+                    return text_input::focus(text_input::Id::new(PROJECT_SEARCH_INPUT_ID));
+                }
+            }
+            Message::ProjectSearchQueryChanged(q) => {
+                self.project_search_query = q;
+            }
+            Message::ProjectSearchSubmit => {
+                self.project_search_results = self.search_workspace(&self.project_search_query);
+            }
+            Message::JumpToProjectMatch { path, line } => {
+                self.project_search_open = false;
+                self.open_file(path);
+                if let Some(doc) = self.active_doc_mut() {
+                    let max = doc.buffer.line_count().saturating_sub(1) as u32;
+                    doc.cursor = Cursor::new(Point::new(line.min(max), 0));
+                }
+                self.ensure_cursor_visible();
+                self.reset_caret_blink();
+            }
+            Message::StartNewFile => {
+                self.new_entry_mode = Some(false);
+                self.new_entry_name.clear();
+                return text_input::focus(text_input::Id::new(NEW_ENTRY_INPUT_ID));
+            }
+            Message::StartNewFolder => {
+                self.new_entry_mode = Some(true);
+                self.new_entry_name.clear();
+                return text_input::focus(text_input::Id::new(NEW_ENTRY_INPUT_ID));
+            }
+            Message::NewEntryInputChanged(v) => {
+                self.new_entry_name = v;
+            }
+            Message::NewEntrySubmit => {
+                if let (Some(is_dir), Some(ws)) = (self.new_entry_mode, self.workspace.as_mut()) {
+                    let name = self.new_entry_name.trim();
+                    if !name.is_empty() {
+                        let target = ws.root().join(name);
+                        let res = if is_dir {
+                            std::fs::create_dir_all(&target)
+                        } else {
+                            if let Some(p) = target.parent() {
+                                let _ = std::fs::create_dir_all(p);
+                            }
+                            std::fs::write(&target, "")
+                        };
+                        match res {
+                            Ok(()) => {
+                                ws.refresh();
+                                if !is_dir {
+                                    self.open_file(target);
+                                }
+                            }
+                            Err(err) => {
+                                self.status_notice = Some(format!("Create error: {err}"));
+                            }
+                        }
+                    }
+                }
+                self.new_entry_mode = None;
+                self.new_entry_name.clear();
+            }
+            Message::CancelNewEntry => {
+                self.new_entry_mode = None;
+                self.new_entry_name.clear();
+            }
+            Message::SaveActive => {
+                self.save_active_doc(false);
+                return self.refresh_git_async();
+            }
+            Message::SaveActiveAs => {
+                self.save_active_doc(true);
+                return self.refresh_git_async();
+            }
             Message::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
             Message::TogglePalette => {
                 self.palette_open = !self.palette_open;
@@ -281,7 +534,29 @@ fn main() {
             }
             Message::ToggleFind => {
                 self.find_open = !self.find_open;
-                if self.find_open {
+                if self.pending_close_tab.is_some() {
+                self.pending_close_tab = None;
+                return Task::none();
+            }
+            if self.quick_open {
+                self.quick_open = false;
+                return Task::none();
+            }
+            if self.project_search_open {
+                self.project_search_open = false;
+                return Task::none();
+            }
+            if self.new_entry_mode.is_some() {
+                self.new_entry_mode = None;
+                self.new_entry_name.clear();
+                return Task::none();
+            }
+            if self.goto_open {
+                self.goto_open = false;
+                self.goto_query.clear();
+                return Task::none();
+            }
+            if self.find_open {
                     self.palette_open = false;
                     self.plugins_open = false;
                     self.settings_open = false;
@@ -351,6 +626,79 @@ fn main() {
                 }
                 self.commands.remove_with_prefix(&format!("{id}."));
             }
+            Message::ShowPluginsCatalog(show) => {
+                self.plugins_show_catalog = show;
+                if show && self.catalog_entries.is_empty() && !self.catalog_loading {
+                    return self.start_load_catalog();
+                }
+            }
+            Message::LoadCatalog => {
+                self.plugins_show_catalog = true;
+                return self.start_load_catalog();
+            }
+            Message::CatalogLoaded(res) => {
+                self.catalog_loading = false;
+                match res {
+                    Ok(entries) => {
+                        self.catalog_entries = entries;
+                        self.catalog_error = None;
+                        self.status_notice = None;
+                    }
+                    Err(err) => {
+                        self.catalog_error = Some(err.clone());
+                        self.status_notice = Some(err);
+                    }
+                }
+            }
+            Message::InstallCatalogEntry(entry) => {
+                let Some(dir) = default_plugins_dir() else {
+                    return Task::none();
+                };
+                self.status_notice = Some(format!("Downloading {}...", entry.name));
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || install_from_catalog(&entry, &dir))
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::CatalogInstalled,
+                );
+            }
+            Message::CatalogInstalled(res) => {
+                let s = Strings::new(self.lang);
+                match res {
+                    Ok(pkg) => {
+                        let id = pkg.manifest.id.clone();
+                        let name = pkg.manifest.name.clone();
+                        if let Some(host) = self.plugin_host.as_mut() {
+                            host.register_installed(pkg);
+                            match host.load_plugin(&id) {
+                                Ok((ui_cmds, lsp_specs)) => {
+                                    self.apply_plugin_ui(ui_cmds);
+                                    self.register_plugin_lsp_specs(lsp_specs);
+                                    let mode = if PluginHost::is_wasm_enabled() {
+                                        "Wasm"
+                                    } else {
+                                        "stub"
+                                    };
+                                    self.status_notice = Some(format!(
+                                        "{} ({mode}): {name}",
+                                        s.plugins_installed_ok()
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.status_notice =
+                                        Some(format!("{}: {err}", s.plugins_install_err()));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.status_notice = Some(format!("{}: {err}", s.plugins_install_err()));
+                    }
+                }
+            }
             Message::ToggleSettings => {
                 self.settings_open = !self.settings_open;
                 if self.settings_open {
@@ -362,12 +710,127 @@ fn main() {
                 self.lang = lang;
                 self.commands.remove_with_prefix("core.");
                 register_builtin_commands(&mut self.commands, lang);
+                self.save_config();
+            }
+            Message::SetTheme(theme_id) => {
+                self.theme = Theme::by_id(&theme_id);
+                self.theme_id = theme_id;
+                self.save_config();
+            }
+            Message::SetFontSize(size) => {
+                self.font_size = size.clamp(10.0, 32.0);
+                self.save_config();
+            }
+            Message::ToggleGotoLine => {
+                self.goto_open = !self.goto_open;
+                self.goto_query.clear();
+                if self.pending_close_tab.is_some() {
+                self.pending_close_tab = None;
+                return Task::none();
+            }
+            if self.quick_open {
+                self.quick_open = false;
+                return Task::none();
+            }
+            if self.project_search_open {
+                self.project_search_open = false;
+                return Task::none();
+            }
+            if self.new_entry_mode.is_some() {
+                self.new_entry_mode = None;
+                self.new_entry_name.clear();
+                return Task::none();
+            }
+            if self.goto_open {
+                    self.palette_open = false;
+                    self.find_open = false;
+                    return text_input::focus(text_input::Id::new(GOTO_INPUT_ID));
+                }
+            }
+            Message::GotoQueryChanged(q) => {
+                self.goto_query = q;
+            }
+            Message::GotoSubmit => {
+                if let Ok(line_1based) = self.goto_query.trim().parse::<usize>() {
+                    let target = line_1based.saturating_sub(1);
+                    if let Some(doc) = self.active_doc_mut() {
+                        let max = doc.buffer.line_count().saturating_sub(1);
+                        let clamped = target.min(max);
+                        doc.cursor = Cursor::new(Point::new(clamped as u32, 0));
+                    }
+                    self.ensure_cursor_visible();
+                }
+                self.goto_open = false;
+                self.goto_query.clear();
+                self.reset_caret_blink();
+            }
+            Message::ToggleProblems => {
+                self.problems_open = !self.problems_open;
+                if self.problems_open {
+                    self.terminal_open = false;
+                }
+            }
+            Message::ToggleTerminal => {
+                self.terminal_open = !self.terminal_open;
+                self.terminal_focused = self.terminal_open;
+                if self.terminal_open {
+                    self.problems_open = false;
+                    return text_input::focus(text_input::Id::new(TERMINAL_INPUT_ID));
+                }
+            }
+            Message::TerminalInputChanged(val) => {
+                self.terminal_focused = true;
+                self.terminal_input = val;
+            }
+            Message::TerminalSubmit => {
+                let cmd = self.terminal_input.trim().to_string();
+                if cmd.is_empty() {
+                    return Task::none();
+                }
+                self.terminal_input.clear();
+                return self.spawn_shell_task(cmd);
+            }
+            Message::TerminalClear => {
+                self.terminal_log.clear();
+            }
+            Message::RunActiveFile => {
+                return self.run_active_file();
+            }
+            Message::CommandFinished(res) => {
+                self.terminal_running = false;
+                if !self.terminal_log.is_empty() {
+                    self.terminal_log.push_str("\n\n");
+                }
+                self.terminal_log
+                    .push_str(&format!("> {}\n{}", res.command_label, res.output));
+                self.terminal_open = true;
+                self.problems_open = false;
+                self.status_notice = if res.success {
+                    None
+                } else {
+                    Some(format!("Command failed: {}", res.command_label))
+                };
+            }
+            Message::JumpToDiagnostic { uri, line, column } => {
+                if let Some(path_str) = uri.strip_prefix("file:///") {
+                    let path = PathBuf::from(path_str.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    if path.is_file() {
+                        self.open_file(path);
+                    }
+                }
+                if let Some(doc) = self.active_doc_mut() {
+                    let max = doc.buffer.line_count().saturating_sub(1) as u32;
+                    doc.cursor = Cursor::new(Point::new(line.min(max), column));
+                }
+                self.ensure_cursor_visible();
+                self.reset_caret_blink();
             }
             Message::EditorClick {
                 point,
                 click_count,
                 extend,
             } => {
+                self.terminal_focused = false;
                 if let Some(doc) = self.active_doc_mut() {
                     match click_count {
                         2 => {
@@ -447,6 +910,13 @@ fn main() {
                 self.shift_held = modifiers.shift();
                 return self.handle_key_press(key, physical_key, modifiers, text.as_deref());
             }
+            Message::EventOccurred(Event::Window(iced::window::Event::FileDropped(path))) => {
+                if path.is_dir() {
+                    self.open_workspace(path);
+                } else if path.is_file() {
+                    self.open_file(path);
+                }
+            }
             Message::EventOccurred(_) => {}
         }
 
@@ -484,15 +954,22 @@ fn main() {
             ..Default::default()
         });
 
-        let base_layout = column![
-            top_bar,
-            top_divider,
-            main_area,
-            bottom_divider,
-            self.view_status_bar()
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let mut main_col = column![top_bar, top_divider, main_area].height(Length::Fill);
+        if self.problems_open {
+            main_col = main_col
+                .push(horizontal_rule(1))
+                .push(self.view_problems_panel());
+        } else if self.terminal_open {
+            main_col = main_col
+                .push(horizontal_rule(1))
+                .push(self.view_terminal_panel());
+        }
+
+        let base_layout = main_col
+            .push(bottom_divider)
+            .push(self.view_status_bar())
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         let mut root_layers: Vec<Element<'_, Message>> = vec![
             container(base_layout)
@@ -515,6 +992,18 @@ fn main() {
         if self.settings_open {
             root_layers.push(self.view_settings_overlay());
         }
+        if self.goto_open {
+            root_layers.push(self.view_goto_overlay());
+        }
+        if self.quick_open {
+            root_layers.push(self.view_quick_open_overlay());
+        }
+        if self.project_search_open {
+            root_layers.push(self.view_project_search_overlay());
+        }
+        if let Some(tab_id) = self.pending_close_tab {
+            root_layers.push(self.view_close_confirm_overlay(tab_id));
+        }
 
         stack(root_layers)
             .width(Length::Fill)
@@ -530,6 +1019,8 @@ fn main() {
         let actions = row![
             toolbar_button(s.btn_folder(), Message::OpenFolderDialog, theme),
             toolbar_button(s.btn_file(), Message::OpenFileDialog, theme),
+            toolbar_button(s.btn_run(), Message::RunActiveFile, theme),
+            toolbar_button(s.btn_terminal(), Message::ToggleTerminal, theme),
             toolbar_button(s.btn_find(), Message::ToggleFind, theme),
             toolbar_button(s.btn_commands(), Message::TogglePalette, theme),
             toolbar_button(s.btn_plugins(), Message::TogglePlugins, theme),
@@ -668,10 +1159,36 @@ fn main() {
 
         let active_path = self.tabs.active_tab().and_then(|t| t.path.as_deref());
         let mut items: Vec<Element<'_, Message>> = vec![
-            container(text(header_title).size(11).color(to_iced(theme.muted)))
-                .padding([6, 8])
-                .into(),
+            row![
+                text(header_title).size(11).color(to_iced(theme.muted)),
+                container(text("")).width(Length::Fill),
+                toolbar_button("+F", Message::StartNewFile, theme),
+                toolbar_button("+D", Message::StartNewFolder, theme),
+            ]
+            .padding([4, 6])
+            .align_y(Alignment::Center)
+            .into(),
         ];
+
+        if let Some(is_dir) = self.new_entry_mode {
+            let ph = if is_dir {
+                s.new_folder_placeholder()
+            } else {
+                s.new_file_placeholder()
+            };
+            items.push(
+                container(
+                    text_input(ph, &self.new_entry_name)
+                        .id(text_input::Id::new(NEW_ENTRY_INPUT_ID))
+                        .on_input(Message::NewEntryInputChanged)
+                        .on_submit(Message::NewEntrySubmit)
+                        .size(12)
+                        .padding([4, 6]),
+                )
+                .padding([2, 6])
+                .into(),
+            );
+        }
 
         if let Some(ws) = &self.workspace {
             self.push_tree_nodes(ws.tree(), 0, active_path, &mut items);
@@ -805,9 +1322,21 @@ fn main() {
                 let content = row![
                     container(text(badge).size(9).color(to_iced(badge_color))).width(18),
                     text(&node.name).size(12).color(to_iced(name_color)),
+                    container(text("")).width(Length::Fill),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center);
+
+                let content = if let Some(git_code) = self.git.files.get(&node.path) {
+                    let gcol = match *git_code {
+                        "A" | "U" => quark_core::RgbColor::new(152, 195, 121),
+                        "D" => self.theme.error,
+                        _ => self.theme.warning,
+                    };
+                    content.push(text(*git_code).size(10).color(to_iced(gcol)))
+                } else {
+                    content
+                };
 
                 out.push(
                     button(content)
@@ -860,6 +1389,7 @@ fn main() {
             .into();
         };
 
+        let uri = doc.buffer.uri();
         Canvas::new(EditorView {
             buffer: &doc.buffer,
             syntax: doc.syntax.as_ref(),
@@ -871,6 +1401,8 @@ fn main() {
             shift_held: self.shift_held,
             find_matches: &self.find_matches,
             active_match: self.find_active_idx,
+            font_size: self.font_size,
+            diagnostics: self.diagnostics.for_uri(&uri),
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1033,74 +1565,212 @@ fn main() {
         let s = Strings::new(self.lang);
         let card_bg = theme.sidebar_bg;
         let card_border = theme.border;
+        let accent = theme.accent;
 
-        let header = row![
-            text(s.plugins_title()).size(15).color(to_iced(theme.foreground)),
+        let top_row = row![
+            text(s.plugins_title())
+                .size(15)
+                .color(to_iced(theme.foreground)),
             container(text("")).width(Length::Fill),
-            toolbar_button(s.install_qkcode_btn(), Message::InstallPluginDialog, theme),
             toolbar_button("x", Message::TogglePlugins, theme),
         ]
-        .spacing(8)
         .align_y(Alignment::Center);
 
-        let mut list = column![].spacing(6);
-        let installed: Vec<_> = self
-            .plugin_host
-            .as_ref()
-            .map(|h| h.installed().collect())
-            .unwrap_or_default();
+        let tab_btn = |label: &'static str, active: bool, msg: Message| -> Element<'_, Message> {
+            let fg = if active {
+                theme.foreground
+            } else {
+                theme.muted
+            };
+            let bg = if active {
+                to_iced_alpha(accent, 0.22)
+            } else {
+                to_iced(theme.background)
+            };
+            let bcol = if active { accent } else { card_border };
+            button(text(label).size(12).color(to_iced(fg)))
+                .padding([5, 10])
+                .style(move |_, _| button::Style {
+                    background: Some(bg.into()),
+                    text_color: to_iced(fg),
+                    border: Border {
+                        color: to_iced(bcol),
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .on_press(msg)
+                .into()
+        };
 
-        if installed.is_empty() {
-            list = list.push(
-                text(s.plugins_empty())
-                    .size(12)
-                    .color(to_iced(theme.muted)),
-            );
-        } else {
-            for pkg in installed {
-                let id = pkg.manifest.id.clone();
-                let meta = format!("{} v{}  ({})", pkg.manifest.name, pkg.manifest.version, pkg.manifest.id);
+        let tabs_row = row![
+            tab_btn(
+                s.catalog_installed_tab(),
+                !self.plugins_show_catalog,
+                Message::ShowPluginsCatalog(false),
+            ),
+            tab_btn(
+                s.catalog_load_btn(),
+                self.plugins_show_catalog,
+                Message::LoadCatalog,
+            ),
+            container(text("")).width(Length::Fill),
+            toolbar_button(s.install_qkcode_btn(), Message::InstallPluginDialog, theme),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        let mut list = column![].spacing(6).width(Length::Fill);
+        if self.plugins_show_catalog {
+            if self.catalog_loading {
                 list = list.push(
-                    container(
-                        row![
-                            column![
-                                text(meta).size(12).color(to_iced(theme.foreground)),
-                                text(&pkg.manifest.description)
-                                    .size(11)
-                                    .color(to_iced(theme.muted)),
-                            ]
-                            .spacing(2),
-                            container(text("")).width(Length::Fill),
-                            toolbar_button(s.cmd_remove(), Message::UnloadPlugin(id), theme),
-                        ]
-                        .align_y(Alignment::Center),
-                    )
-                    .padding(8)
-                    .width(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(to_iced(theme.background).into()),
-                        border: Border {
-                            color: to_iced(card_border),
-                            width: 1.0,
-                            radius: 5.0.into(),
-                        },
-                        ..Default::default()
-                    }),
+                    text(s.catalog_loading())
+                        .size(12)
+                        .color(to_iced(theme.muted)),
                 );
+            } else if let Some(err) = &self.catalog_error {
+                list = list.push(text(err.as_str()).size(12).color(to_iced(theme.error)));
+            } else if self.catalog_entries.is_empty() {
+                list = list.push(
+                    text(s.catalog_empty())
+                        .size(12)
+                        .color(to_iced(theme.muted)),
+                );
+            } else {
+                let installed_ids: HashSet<String> = self
+                    .plugin_host
+                    .as_ref()
+                    .map(|h| h.installed().map(|p| p.manifest.id.clone()).collect())
+                    .unwrap_or_default();
+
+                for entry in &self.catalog_entries {
+                    let meta = format!("{} v{}  ({})", entry.name, entry.version, entry.id);
+                    let is_installed = installed_ids.contains(&entry.id);
+                    let action: Element<'_, Message> = if is_installed {
+                        let ok_color = quark_core::RgbColor::new(152, 195, 121);
+                        container(
+                            text(s.catalog_installed_badge())
+                                .size(11)
+                                .color(to_iced(ok_color)),
+                        )
+                        .padding([4, 10])
+                        .style(move |_| container::Style {
+                            background: Some(to_iced_alpha(ok_color, 0.14).into()),
+                            border: Border {
+                                color: to_iced(ok_color),
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..Default::default()
+                        })
+                        .into()
+                    } else {
+                        let e_clone = entry.clone();
+                        toolbar_button(
+                            s.catalog_install_btn(),
+                            Message::InstallCatalogEntry(e_clone),
+                            theme,
+                        )
+                    };
+
+                    list = list.push(
+                        container(
+                            row![
+                                column![
+                                    text(meta).size(12).color(to_iced(theme.foreground)),
+                                    text(&entry.description)
+                                        .size(11)
+                                        .color(to_iced(theme.muted)),
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill),
+                                action,
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(to_iced(theme.background).into()),
+                            border: Border {
+                                color: to_iced(card_border),
+                                width: 1.0,
+                                radius: 5.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    );
+                }
+            }
+        } else {
+            let installed: Vec<_> = self
+                .plugin_host
+                .as_ref()
+                .map(|h| h.installed().collect())
+                .unwrap_or_default();
+
+            if installed.is_empty() {
+                list = list.push(
+                    text(s.plugins_empty())
+                        .size(12)
+                        .color(to_iced(theme.muted)),
+                );
+            } else {
+                for pkg in installed {
+                    let id = pkg.manifest.id.clone();
+                    let meta = format!(
+                        "{} v{}  ({})",
+                        pkg.manifest.name, pkg.manifest.version, pkg.manifest.id
+                    );
+                    list = list.push(
+                        container(
+                            row![
+                                column![
+                                    text(meta).size(12).color(to_iced(theme.foreground)),
+                                    text(&pkg.manifest.description)
+                                        .size(11)
+                                        .color(to_iced(theme.muted)),
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill),
+                                toolbar_button(s.cmd_remove(), Message::UnloadPlugin(id), theme),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(to_iced(theme.background).into()),
+                            border: Border {
+                                color: to_iced(card_border),
+                                width: 1.0,
+                                radius: 5.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    );
+                }
             }
         }
 
         let card = container(
             column![
-                header,
+                top_row,
+                tabs_row,
                 horizontal_rule(1),
-                scrollable(list).height(Length::Shrink),
+                scrollable(list)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(280.0)),
                 text(s.plugins_hint()).size(11).color(to_iced(theme.muted)),
             ]
             .spacing(10)
-            .padding(14),
+            .padding(16),
         )
-        .width(580)
+        .width(680)
+        .clip(true)
         .style(move |_| container::Style {
             background: Some(to_iced(card_bg).into()),
             border: Border {
@@ -1109,9 +1779,9 @@ fn main() {
                 radius: 8.0.into(),
             },
             shadow: Shadow {
-                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.58),
-                offset: Vector::new(0.0, 10.0),
-                blur_radius: 28.0,
+                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                offset: Vector::new(0.0, 12.0),
+                blur_radius: 32.0,
             },
             ..Default::default()
         });
@@ -1120,10 +1790,14 @@ fn main() {
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(iced::Padding {
-                top: 64.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 0.0,
+                top: 56.0,
+                right: 16.0,
+                bottom: 16.0,
+                left: 16.0,
+            })
+            .style(|_| container::Style {
+                background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.50).into()),
+                ..Default::default()
             })
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(iced::alignment::Vertical::Top)
@@ -1184,12 +1858,66 @@ fn main() {
             r
         };
 
+        let font_row = row![
+            text(s.settings_font_size())
+                .size(13)
+                .color(to_iced(theme.foreground)),
+            container(text("")).width(Length::Fill),
+            toolbar_button("-", Message::SetFontSize(self.font_size - 1.0), theme),
+            text(format!("{:.0} px", self.font_size))
+                .size(12)
+                .color(to_iced(theme.foreground)),
+            toolbar_button("+", Message::SetFontSize(self.font_size + 1.0), theme),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let theme_row = {
+            let mut r = row![].spacing(6).align_y(Alignment::Center);
+            for &(tid, tlabel) in Theme::PRESETS {
+                let active = self.theme_id == tid;
+                let bg = if active {
+                    to_iced_alpha(accent, 0.25)
+                } else {
+                    to_iced(theme.background)
+                };
+                let b_color = if active { accent } else { card_border };
+                let fg = if active {
+                    theme.foreground
+                } else {
+                    theme.muted
+                };
+                r = r.push(
+                    button(text(tlabel).size(11).color(to_iced(fg)))
+                        .padding([5, 10])
+                        .style(move |_, _| button::Style {
+                            background: Some(bg.into()),
+                            text_color: to_iced(fg),
+                            border: Border {
+                                color: to_iced(b_color),
+                                width: 1.0,
+                                radius: 5.0.into(),
+                            },
+                            ..Default::default()
+                        })
+                        .on_press(Message::SetTheme(tid.to_string())),
+                );
+            }
+            column![
+                text(s.settings_theme())
+                    .size(13)
+                    .color(to_iced(theme.foreground)),
+                r
+            ]
+            .spacing(8)
+        };
+
         let card = container(
-            column![header, horizontal_rule(1), lang_row]
+            column![header, horizontal_rule(1), lang_row, font_row, theme_row]
                 .spacing(14)
                 .padding(16),
         )
-        .width(460)
+        .width(520)
         .style(move |_| container::Style {
             background: Some(to_iced(card_bg).into()),
             border: Border {
@@ -1219,6 +1947,459 @@ fn main() {
             .into()
     }
 
+    fn view_goto_overlay(&self) -> Element<'_, Message> {
+        let theme = &self.theme;
+        let s = Strings::new(self.lang);
+        let card_bg = theme.sidebar_bg;
+        let card_border = theme.border;
+
+        let card = container(
+            text_input(s.goto_placeholder(), &self.goto_query)
+                .id(text_input::Id::new(GOTO_INPUT_ID))
+                .on_input(Message::GotoQueryChanged)
+                .on_submit(Message::GotoSubmit)
+                .padding([8, 10])
+                .size(13),
+        )
+        .width(320)
+        .padding(8)
+        .style(move |_| container::Style {
+            background: Some(to_iced(card_bg).into()),
+            border: Border {
+                color: to_iced(card_border),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.55),
+                offset: Vector::new(0.0, 8.0),
+                blur_radius: 24.0,
+            },
+            ..Default::default()
+        });
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: 44.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Top)
+            .into()
+    }
+
+    fn view_terminal_panel(&self) -> Element<'_, Message> {
+        let theme = &self.theme;
+        let s = Strings::new(self.lang);
+        let status = if self.terminal_running {
+            s.terminal_running()
+        } else {
+            ""
+        };
+
+        let header = row![
+            text(s.terminal_title())
+                .size(11)
+                .color(to_iced(theme.muted)),
+            text(status).size(11).color(to_iced(theme.accent)),
+            container(text("")).width(Length::Fill),
+            toolbar_button(s.btn_run(), Message::RunActiveFile, theme),
+            toolbar_button(s.terminal_clear(), Message::TerminalClear, theme),
+            toolbar_button("x", Message::ToggleTerminal, theme),
+        ]
+        .spacing(8)
+        .padding([4, 10])
+        .align_y(Alignment::Center);
+
+        let log_view = scrollable(
+            container(
+                text(if self.terminal_log.is_empty() {
+                    ""
+                } else {
+                    self.terminal_log.as_str()
+                })
+                .font(iced::Font::MONOSPACE)
+                .size(12)
+                .color(to_iced(theme.foreground)),
+            )
+            .padding([4, 10])
+            .width(Length::Fill),
+        )
+        .height(Length::Fill);
+
+        let input_row = container(
+            row![
+                text(">").font(iced::Font::MONOSPACE).size(12).color(to_iced(theme.accent)),
+                text_input(s.terminal_placeholder(), &self.terminal_input)
+                    .id(text_input::Id::new(TERMINAL_INPUT_ID))
+                    .on_input(Message::TerminalInputChanged)
+                    .on_submit(Message::TerminalSubmit)
+                    .font(iced::Font::MONOSPACE)
+                    .size(12)
+                    .padding([4, 8])
+                    .width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10]);
+
+        container(column![header, log_view, input_row])
+            .width(Length::Fill)
+            .height(210)
+            .style(move |_| container::Style {
+                background: Some(to_iced(theme.sidebar_bg).into()),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_quick_open_overlay(&self) -> Element<'_, Message> {
+        let theme = &self.theme;
+        let s = Strings::new(self.lang);
+        let q = self.quick_open_query.trim().to_lowercase();
+        let ws_root = self.workspace.as_ref().map(|w| w.root());
+
+        let matches: Vec<&PathBuf> = self
+            .quick_open_files
+            .iter()
+            .filter(|p| q.is_empty() || p.to_string_lossy().to_lowercase().contains(&q))
+            .take(12)
+            .collect();
+        let first_path = matches.first().map(|p| (*p).clone());
+
+        let mut input = text_input(s.quick_open_placeholder(), &self.quick_open_query)
+            .id(text_input::Id::new(QUICK_OPEN_INPUT_ID))
+            .on_input(Message::QuickOpenQueryChanged)
+            .padding([8, 10])
+            .size(13);
+        if let Some(p) = first_path {
+            input = input.on_submit(Message::OpenPath(p));
+        }
+
+        let mut list = column![].spacing(2);
+        for path in matches {
+            let display = ws_root
+                .and_then(|r| path.strip_prefix(r).ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let fg = theme.foreground;
+            let hover_bg = theme.active_line_bg;
+            list = list.push(
+                button(text(display).size(12).color(to_iced(fg)))
+                    .padding([5, 10])
+                    .width(Length::Fill)
+                    .style(move |_, status| button::Style {
+                        background: match status {
+                            button::Status::Hovered => Some(to_iced(hover_bg).into()),
+                            _ => None,
+                        },
+                        text_color: to_iced(fg),
+                        border: Border::default().rounded(4),
+                        ..Default::default()
+                    })
+                    .on_press(Message::OpenPath(path.clone())),
+            );
+        }
+
+        let card_bg = theme.sidebar_bg;
+        let card_border = theme.border;
+        let card = container(column![input, list].spacing(6).padding(8))
+            .width(560)
+            .style(move |_| container::Style {
+                background: Some(to_iced(card_bg).into()),
+                border: Border {
+                    color: to_iced(card_border),
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                shadow: Shadow {
+                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.58),
+                    offset: Vector::new(0.0, 10.0),
+                    blur_radius: 28.0,
+                },
+                ..Default::default()
+            });
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: 44.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Top)
+            .into()
+    }
+
+    fn view_project_search_overlay(&self) -> Element<'_, Message> {
+        let theme = &self.theme;
+        let s = Strings::new(self.lang);
+        let ws_root = self.workspace.as_ref().map(|w| w.root());
+
+        let input = text_input(s.project_search_placeholder(), &self.project_search_query)
+            .id(text_input::Id::new(PROJECT_SEARCH_INPUT_ID))
+            .on_input(Message::ProjectSearchQueryChanged)
+            .on_submit(Message::ProjectSearchSubmit)
+            .padding([8, 10])
+            .size(13);
+
+        let mut list = column![].spacing(2);
+        for (path, line, snippet) in self.project_search_results.iter().take(40) {
+            let rel = ws_root
+                .and_then(|r| path.strip_prefix(r).ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let label = format!("{rel}:{line}  {snippet}");
+            let fg = theme.foreground;
+            let hover_bg = theme.active_line_bg;
+            list = list.push(
+                button(text(label).size(11).color(to_iced(fg)))
+                    .padding([4, 8])
+                    .width(Length::Fill)
+                    .style(move |_, status| button::Style {
+                        background: match status {
+                            button::Status::Hovered => Some(to_iced(hover_bg).into()),
+                            _ => None,
+                        },
+                        text_color: to_iced(fg),
+                        border: Border::default().rounded(3),
+                        ..Default::default()
+                    })
+                    .on_press(Message::JumpToProjectMatch {
+                        path: path.clone(),
+                        line: line.saturating_sub(1),
+                    }),
+            );
+        }
+
+        let card_bg = theme.sidebar_bg;
+        let card_border = theme.border;
+        let card = container(
+            column![
+                input,
+                scrollable(list)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(260.0)),
+            ]
+            .spacing(6)
+            .padding(10),
+        )
+        .width(660)
+        .style(move |_| container::Style {
+            background: Some(to_iced(card_bg).into()),
+            border: Border {
+                color: to_iced(card_border),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.62),
+                offset: Vector::new(0.0, 10.0),
+                blur_radius: 28.0,
+            },
+            ..Default::default()
+        });
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                top: 44.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .style(|_| container::Style {
+                background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45).into()),
+                ..Default::default()
+            })
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Top)
+            .into()
+    }
+
+    fn view_close_confirm_overlay(&self, tab_id: TabId) -> Element<'_, Message> {
+        let theme = &self.theme;
+        let s = Strings::new(self.lang);
+        let tab_name = self
+            .tabs
+            .tabs()
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+
+        let card_bg = theme.sidebar_bg;
+        let card_border = theme.border;
+        let card = container(
+            column![
+                text(s.close_confirm_title())
+                    .size(15)
+                    .color(to_iced(theme.foreground)),
+                text(tab_name).size(12).color(to_iced(theme.muted)),
+                row![
+                    container(text("")).width(Length::Fill),
+                    toolbar_button(
+                        s.close_confirm_cancel(),
+                        Message::ConfirmCloseCancel,
+                        theme,
+                    ),
+                    toolbar_button(
+                        s.close_confirm_discard(),
+                        Message::ConfirmCloseDiscard(tab_id),
+                        theme,
+                    ),
+                    toolbar_button(
+                        s.close_confirm_save(),
+                        Message::ConfirmCloseSave(tab_id),
+                        theme,
+                    ),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12)
+            .padding(16),
+        )
+        .width(420)
+        .style(move |_| container::Style {
+            background: Some(to_iced(card_bg).into()),
+            border: Border {
+                color: to_iced(card_border),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.65),
+                offset: Vector::new(0.0, 12.0),
+                blur_radius: 30.0,
+            },
+            ..Default::default()
+        });
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.50).into()),
+                ..Default::default()
+            })
+            .align_x(iced::alignment::Horizontal::Center)
+            .align_y(iced::alignment::Vertical::Center)
+            .into()
+    }
+
+    fn collect_workspace_files(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(ws) = &self.workspace {
+            collect_nodes(ws.tree(), &mut out);
+        }
+        out
+    }
+
+    fn search_workspace(&self, query: &str) -> Vec<(PathBuf, u32, String)> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut results = Vec::new();
+        for path in self.collect_workspace_files() {
+            if results.len() >= 100 {
+                break;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (idx, line) in content.lines().enumerate() {
+                if line.to_lowercase().contains(&q) {
+                    let snippet: String = line.trim().chars().take(90).collect();
+                    results.push((path.clone(), (idx + 1) as u32, snippet));
+                    if results.len() >= 100 {
+                        break;
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    fn view_problems_panel(&self) -> Element<'_, Message> {
+        let theme = &self.theme;
+        let s = Strings::new(self.lang);
+        let header = row![
+            text(s.problems_title()).size(11).color(to_iced(theme.muted)),
+            container(text("")).width(Length::Fill),
+            toolbar_button("x", Message::ToggleProblems, theme),
+        ]
+        .padding([4, 10])
+        .align_y(Alignment::Center);
+
+        let mut rows = column![].spacing(2).padding([2, 8]);
+        let all: Vec<_> = self.diagnostics.all().collect();
+        if all.is_empty() {
+            rows = rows.push(
+                text(s.problems_empty())
+                    .size(12)
+                    .color(to_iced(theme.muted)),
+            );
+        } else {
+            for diag in all.into_iter().take(100) {
+                let color = match diag.severity {
+                    Severity::Error => theme.error,
+                    Severity::Warning => theme.warning,
+                    Severity::Info => theme.accent,
+                };
+                let sev_tag = match diag.severity {
+                    Severity::Error => "E",
+                    Severity::Warning => "W",
+                    Severity::Info => "I",
+                };
+                let label = format!(
+                    "[{sev_tag}] {} ({}:{})",
+                    diag.message,
+                    diag.range.start.line + 1,
+                    diag.range.start.column + 1
+                );
+                let hover_bg = theme.active_line_bg;
+                rows = rows.push(
+                    button(text(label).size(11).color(to_iced(color)))
+                        .width(Length::Fill)
+                        .padding([3, 6])
+                        .style(move |_, status| button::Style {
+                            background: match status {
+                                button::Status::Hovered => Some(to_iced(hover_bg).into()),
+                                _ => None,
+                            },
+                            text_color: to_iced(color),
+                            border: Border::default().rounded(3),
+                            ..Default::default()
+                        })
+                        .on_press(Message::JumpToDiagnostic {
+                            uri: diag.uri.clone(),
+                            line: diag.range.start.line,
+                            column: diag.range.start.column,
+                        }),
+                );
+            }
+        }
+
+        container(column![header, scrollable(rows).height(Length::Fill)])
+            .width(Length::Fill)
+            .height(150)
+            .style(move |_| container::Style {
+                background: Some(to_iced(theme.sidebar_bg).into()),
+                ..Default::default()
+            })
+            .into()
+    }
+
     fn view_status_bar(&self) -> Element<'_, Message> {
         let theme = &self.theme;
         let s = Strings::new(self.lang);
@@ -1237,20 +2418,40 @@ fn main() {
             None => (String::new(), "plaintext".to_string(), "LF".to_string()),
         };
 
-        let mut left = row![
-            text(format!("E: {errors}")).size(11).color(to_iced(if errors > 0 {
-                theme.error
-            } else {
-                theme.muted
-            })),
-            text(format!("W: {warnings}")).size(11).color(to_iced(if warnings > 0 {
-                theme.warning
-            } else {
-                theme.muted
-            })),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+        let problems_btn = button(
+            row![
+                text(format!("E: {errors}")).size(11).color(to_iced(if errors > 0 {
+                    theme.error
+                } else {
+                    theme.muted
+                })),
+                text(format!("W: {warnings}")).size(11).color(to_iced(if warnings > 0 {
+                    theme.warning
+                } else {
+                    theme.muted
+                })),
+            ]
+            .spacing(10),
+        )
+        .padding([0, 4])
+        .style(|_, _| button::Style {
+            background: None,
+            ..Default::default()
+        })
+        .on_press(Message::ToggleProblems);
+
+        let mut left = row![problems_btn]
+            .spacing(10)
+            .align_y(Alignment::Center);
+
+        if let Some(branch) = &self.git.branch {
+            left = left.push(container(vertical_rule(1)).height(12));
+            left = left.push(
+                text(format!("git:{branch}"))
+                    .size(11)
+                    .color(to_iced(theme.accent)),
+            );
+        }
 
         if let Some(msg) = &self.status_notice {
             left = left.push(container(vertical_rule(1)).height(12));
@@ -1293,8 +2494,104 @@ fn main() {
 
     fn open_workspace(&mut self, root: PathBuf) {
         self.expanded_dirs.clear();
+        self.git = query_git_snapshot(&root);
         self.workspace = Some(Workspace::open(root));
         self.sidebar_visible = true;
+        self.save_config();
+    }
+
+    fn refresh_git_async(&self) -> Task<Message> {
+        let Some(root) = self.workspace.as_ref().map(|ws| ws.root().to_path_buf()) else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || query_git_snapshot(&root))
+                    .await
+                    .unwrap_or_default()
+            },
+            Message::GitUpdated,
+        )
+    }
+
+    fn save_config(&self) {
+        if let Some(path) = config_file_path() {
+            let cfg = EditorConfig {
+                language: self.lang.code().to_string(),
+                theme: self.theme_id.clone(),
+                font_size: self.font_size,
+                last_workspace: self.workspace.as_ref().map(|ws| ws.root().to_path_buf()),
+            };
+            let _ = cfg.save_to_path(&path);
+        }
+    }
+
+    fn start_load_catalog(&mut self) -> Task<Message> {
+        self.catalog_loading = true;
+        self.catalog_error = None;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(|| fetch_catalog(DEFAULT_CATALOG_URL))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map(|idx| idx.plugins)
+                    .map_err(|e| e.to_string())
+            },
+            Message::CatalogLoaded,
+        )
+    }
+
+    fn spawn_shell_task(&mut self, cmd_line: String) -> Task<Message> {
+        let cwd = self
+            .workspace
+            .as_ref()
+            .map(|ws| ws.root().to_path_buf())
+            .or_else(|| {
+                self.active_doc()
+                    .and_then(|d| d.buffer.path())
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_path_buf())
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        self.terminal_open = true;
+        self.problems_open = false;
+        self.terminal_running = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || run_shell_command(&cmd_line, &cwd))
+                    .await
+                    .unwrap_or_else(|e| RunOutput {
+                        command_label: String::new(),
+                        output: format!("Task error: {e}"),
+                        success: false,
+                    })
+            },
+            Message::CommandFinished,
+        )
+    }
+
+    fn run_active_file(&mut self) -> Task<Message> {
+        let s = Strings::new(self.lang);
+        let Some((path, lang_id)) = self
+            .active_doc()
+            .and_then(|d| d.buffer.path().map(|p| (p.to_path_buf(), d.buffer.language_id().to_string())))
+        else {
+            self.terminal_open = true;
+            self.terminal_log = s.run_no_file().to_string();
+            return Task::none();
+        };
+
+        // Auto-save before running.
+        self.save_active_doc(false);
+
+        let ws_root = self.workspace.as_ref().map(|ws| ws.root());
+        let Some(cmd_line) = build_run_command(&path, &lang_id, ws_root) else {
+            self.terminal_open = true;
+            self.terminal_log = format!("{}: {lang_id}", s.run_unsupported());
+            return Task::none();
+        };
+
+        self.spawn_shell_task(cmd_line)
     }
 
     fn open_file(&mut self, path: PathBuf) {
@@ -1432,6 +2729,36 @@ fn main() {
                 self.settings_open = true;
                 self.plugins_open = false;
             }
+            "core.gotoLine" => {
+                self.goto_open = true;
+                self.goto_query.clear();
+                return text_input::focus(text_input::Id::new(GOTO_INPUT_ID));
+            }
+            "core.toggleProblems" => self.problems_open = !self.problems_open,
+            "core.zoomIn" => {
+                self.font_size = (self.font_size + 1.0).min(32.0);
+                self.save_config();
+            }
+            "core.zoomOut" => {
+                self.font_size = (self.font_size - 1.0).max(10.0);
+                self.save_config();
+            }
+            "core.zoomReset" => {
+                self.font_size = 14.0;
+                self.save_config();
+            }
+            "core.runFile" => return self.run_active_file(),
+            "core.toggleTerminal" => {
+                self.terminal_open = !self.terminal_open;
+                if self.terminal_open {
+                    self.problems_open = false;
+                    return text_input::focus(text_input::Id::new(TERMINAL_INPUT_ID));
+                }
+            }
+            "core.toggleComment" => self.toggle_line_comment(),
+            "core.duplicateLine" => self.duplicate_line_or_selection(),
+            "core.moveLineUp" => self.move_lines(-1),
+            "core.moveLineDown" => self.move_lines(1),
             other => {
                 let active_buf = self.active_doc().map(|d| d.buffer.clone());
                 let dispatched = self
@@ -1500,6 +2827,28 @@ fn main() {
                 self.settings_open = false;
                 return Task::none();
             }
+            if self.pending_close_tab.is_some() {
+                self.pending_close_tab = None;
+                return Task::none();
+            }
+            if self.quick_open {
+                self.quick_open = false;
+                return Task::none();
+            }
+            if self.project_search_open {
+                self.project_search_open = false;
+                return Task::none();
+            }
+            if self.new_entry_mode.is_some() {
+                self.new_entry_mode = None;
+                self.new_entry_name.clear();
+                return Task::none();
+            }
+            if self.goto_open {
+                self.goto_open = false;
+                self.goto_query.clear();
+                return Task::none();
+            }
             if self.find_open {
                 self.find_open = false;
                 self.find_matches.clear();
@@ -1535,12 +2884,25 @@ fn main() {
                     return Task::none();
                 }
                 Code::KeyP => {
-                    self.palette_open = !self.palette_open;
-                    self.palette_query.clear();
-                    self.palette_selected = 0;
-                    if self.palette_open {
-                        self.find_open = false;
-                        return text_input::focus(text_input::Id::new(PALETTE_INPUT_ID));
+                    if modifiers.shift() {
+                        self.palette_open = !self.palette_open;
+                        self.palette_query.clear();
+                        self.palette_selected = 0;
+                        if self.palette_open {
+                            self.find_open = false;
+                            self.quick_open = false;
+                            self.project_search_open = false;
+                            return text_input::focus(text_input::Id::new(PALETTE_INPUT_ID));
+                        }
+                    } else {
+                        self.quick_open = !self.quick_open;
+                        self.quick_open_query.clear();
+                        if self.quick_open {
+                            self.palette_open = false;
+                            self.project_search_open = false;
+                            self.quick_open_files = self.collect_workspace_files();
+                            return text_input::focus(text_input::Id::new(QUICK_OPEN_INPUT_ID));
+                        }
                     }
                     return Task::none();
                 }
@@ -1550,9 +2912,48 @@ fn main() {
                     self.palette_open = false;
                     return Task::none();
                 }
+                Code::KeyJ => {
+                    self.terminal_open = !self.terminal_open;
+                    if self.terminal_open {
+                        self.problems_open = false;
+                        return text_input::focus(text_input::Id::new(TERMINAL_INPUT_ID));
+                    }
+                    return Task::none();
+                }
+                Code::KeyG => {
+                    self.goto_open = true;
+                    self.goto_query.clear();
+                    self.palette_open = false;
+                    self.find_open = false;
+                    return text_input::focus(text_input::Id::new(GOTO_INPUT_ID));
+                }
+                Code::Equal | Code::NumpadAdd => {
+                    self.font_size = (self.font_size + 1.0).min(32.0);
+                    self.save_config();
+                    return Task::none();
+                }
+                Code::Minus | Code::NumpadSubtract => {
+                    self.font_size = (self.font_size - 1.0).max(10.0);
+                    self.save_config();
+                    return Task::none();
+                }
+                Code::Digit0 => {
+                    self.font_size = 14.0;
+                    self.save_config();
+                    return Task::none();
+                }
                 Code::KeyF => {
+                    if modifiers.shift() {
+                        self.project_search_open = true;
+                        self.find_open = false;
+                        self.palette_open = false;
+                        self.quick_open = false;
+                        return text_input::focus(text_input::Id::new(PROJECT_SEARCH_INPUT_ID));
+                    }
                     self.find_open = true;
                     self.palette_open = false;
+                    self.quick_open = false;
+                    self.project_search_open = false;
                     self.refresh_find_matches();
                     return text_input::focus(text_input::Id::new(FIND_INPUT_ID));
                 }
@@ -1616,6 +3017,15 @@ fn main() {
                     self.ensure_cursor_visible();
                     return Task::none();
                 }
+                Code::Slash if !self.palette_open && !self.find_open && !self.goto_open => {
+                    self.toggle_line_comment();
+                    return Task::none();
+                }
+                Code::KeyD if !self.palette_open && !self.find_open && !self.goto_open => {
+                    self.duplicate_line_or_selection();
+                    self.ensure_cursor_visible();
+                    return Task::none();
+                }
                 Code::Delete if !self.palette_open && !self.find_open => {
                     self.delete_word(true);
                     self.ensure_cursor_visible();
@@ -1625,12 +3035,42 @@ fn main() {
             }
         }
 
+        // F5 runs active file
+        if key == Key::Named(Named::F5) && !self.palette_open {
+            return self.run_active_file();
+        }
+
         // Do not send typing into editor while an overlay text input is open.
-        if self.palette_open || self.find_open {
+        if self.palette_open
+            || self.find_open
+            || self.goto_open
+            || self.quick_open
+            || self.project_search_open
+            || self.new_entry_mode.is_some()
+            || self.pending_close_tab.is_some()
+            || (self.terminal_open && self.terminal_focused)
+        {
             if self.find_open && key == Key::Named(Named::Enter) && modifiers.shift() {
                 self.step_find_match(false);
             }
             return Task::none();
+        }
+
+        // Alt+ArrowUp / Alt+ArrowDown moves the current line (or selected lines).
+        if modifiers.alt() && !modifiers.command() {
+            match key {
+                Key::Named(Named::ArrowUp) => {
+                    self.move_lines(-1);
+                    self.ensure_cursor_visible();
+                    return Task::none();
+                }
+                Key::Named(Named::ArrowDown) => {
+                    self.move_lines(1);
+                    self.ensure_cursor_visible();
+                    return Task::none();
+                }
+                _ => {}
+            }
         }
 
         match key {
@@ -1642,13 +3082,7 @@ fn main() {
             Key::Named(Named::End) => self.move_cursor_line_edge(true, modifiers.shift()),
             Key::Named(Named::PageUp) => self.move_cursor_vertical(-20, modifiers.shift()),
             Key::Named(Named::PageDown) => self.move_cursor_vertical(20, modifiers.shift()),
-            Key::Named(Named::Enter) => {
-                let eol = self
-                    .active_doc()
-                    .map(|d| d.buffer.line_ending().as_str())
-                    .unwrap_or("\n");
-                self.insert_text_at_cursor(eol, false);
-            }
+            Key::Named(Named::Enter) => self.insert_smart_newline(),
             Key::Named(Named::Tab) => self.insert_text_at_cursor("    ", false),
             Key::Named(Named::Backspace) => self.backspace(),
             Key::Named(Named::Delete) => self.delete_forward(),
@@ -1660,7 +3094,7 @@ fn main() {
                     && !s.is_empty()
                     && !s.chars().all(|c| c.is_control())
                 {
-                    self.insert_text_at_cursor(s, true);
+                    self.insert_with_autopairs(s);
                 }
             }
         }
@@ -1753,12 +3187,24 @@ fn main() {
                 return;
             }
             let prev_byte = prev_char_boundary(&doc.buffer, head_byte);
+            let next_byte = next_char_boundary(&doc.buffer, head_byte);
+            let prev_ch = doc.buffer.byte_slice(prev_byte, head_byte);
+            let next_ch = doc.buffer.byte_slice(head_byte, next_byte);
+            // Paired Backspace: deleting opening bracket/quote inside an empty pair deletes both.
+            let delete_end = match (prev_ch.as_deref(), next_ch.as_deref()) {
+                (Some("("), Some(")"))
+                | (Some("["), Some("]"))
+                | (Some("{"), Some("}"))
+                | (Some("\""), Some("\""))
+                | (Some("'"), Some("'")) => next_byte,
+                _ => head_byte,
+            };
             let before = doc.cursor;
             let old_text = doc
                 .buffer
-                .byte_slice(prev_byte, head_byte)
+                .byte_slice(prev_byte, delete_end)
                 .unwrap_or_default();
-            if let Ok(change) = doc.buffer.delete(prev_byte, head_byte) {
+            if let Ok(change) = doc.buffer.delete(prev_byte, delete_end) {
                 doc.cursor = Cursor::new(doc.buffer.byte_to_point(prev_byte));
                 doc.undo.push_coalesced(
                     EditRecord {
@@ -1768,7 +3214,7 @@ fn main() {
                         cursor_before: before,
                         cursor_after: doc.cursor,
                     },
-                    true,
+                    delete_end == head_byte,
                 );
                 if let Some(syn) = doc.syntax.as_mut() {
                     let _ = syn.apply_edit(&doc.buffer, &change);
@@ -2067,6 +3513,357 @@ fn main() {
         self.caret_visible = true;
     }
 
+    /// Inserts typed text with smart auto-closing pairs (`()`, `[]`, `{}`, `""`, `''`).
+    /// Always places the caret strictly BETWEEN the opening and closing characters.
+    fn insert_with_autopairs(&mut self, s: &str) {
+        let mut chars = s.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            self.insert_text_at_cursor(s, true);
+            return;
+        };
+
+        let closing = match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            _ => None,
+        };
+
+        let is_closing = matches!(ch, ')' | ']' | '}' | '"' | '\'');
+
+        // Overtype: if the user types the closing char that is already directly after the caret,
+        // just advance past it without duplicating.
+        if is_closing
+            && let Some(doc) = self.active_doc_mut()
+            && !doc.cursor.has_selection()
+        {
+            let head_byte = doc.buffer.point_to_byte(doc.cursor.head);
+            let next_byte = next_char_boundary(&doc.buffer, head_byte);
+            if next_byte > head_byte
+                && doc.buffer.byte_slice(head_byte, next_byte).as_deref() == Some(s)
+            {
+                doc.cursor.move_to(doc.buffer.byte_to_point(next_byte), false);
+                return;
+            }
+        }
+
+        if let Some(close_ch) = closing {
+            let Some(doc_id) = self.tabs.active_tab().map(|t| t.document_id) else {
+                return;
+            };
+            if let Some(doc) = self.docs.get_mut(&doc_id) {
+                let before = doc.cursor;
+                if doc.cursor.has_selection() {
+                    // Wrap the active selection in the pair and keep it selected inside.
+                    let r = doc.cursor.selection_range();
+                    let start_byte = doc.buffer.point_to_byte(r.start);
+                    let end_byte = doc.buffer.point_to_byte(r.end);
+                    let old_text = doc
+                        .buffer
+                        .byte_slice(start_byte, end_byte)
+                        .unwrap_or_default();
+                    let wrapped = format!("{ch}{old_text}{close_ch}");
+                    if let Ok(change) = doc.buffer.replace(start_byte, end_byte, &wrapped) {
+                        let inner_start = doc.buffer.byte_to_point(start_byte + ch.len_utf8());
+                        let inner_end =
+                            doc.buffer.byte_to_point(start_byte + ch.len_utf8() + old_text.len());
+                        doc.cursor = Cursor::with_selection(inner_start, inner_end);
+                        doc.undo.push(EditRecord {
+                            start_byte,
+                            old_text,
+                            new_text: wrapped,
+                            cursor_before: before,
+                            cursor_after: doc.cursor,
+                        });
+                        if let Some(syn) = doc.syntax.as_mut() {
+                            let _ = syn.apply_edit(&doc.buffer, &change);
+                        }
+                        self.tabs.set_dirty(doc_id, doc.buffer.is_dirty());
+                    }
+                } else {
+                    // Empty caret: insert pair and place caret EXACTLY between them.
+                    let pos = doc.buffer.point_to_byte(doc.cursor.head);
+                    let pair = format!("{ch}{close_ch}");
+                    if let Ok(change) = doc.buffer.insert(pos, &pair) {
+                        let middle = doc.buffer.byte_to_point(pos + ch.len_utf8());
+                        doc.cursor = Cursor::new(middle);
+                        doc.undo.push(EditRecord {
+                            start_byte: pos,
+                            old_text: String::new(),
+                            new_text: pair,
+                            cursor_before: before,
+                            cursor_after: doc.cursor,
+                        });
+                        if let Some(syn) = doc.syntax.as_mut() {
+                            let _ = syn.apply_edit(&doc.buffer, &change);
+                        }
+                        self.tabs.set_dirty(doc_id, doc.buffer.is_dirty());
+                    }
+                }
+            }
+            if self.find_open {
+                self.refresh_find_matches();
+            }
+            return;
+        }
+
+        self.insert_text_at_cursor(s, true);
+    }
+
+    fn insert_smart_newline(&mut self) {
+        let Some(doc_id) = self.tabs.active_tab().map(|t| t.document_id) else {
+            return;
+        };
+        let Some(doc) = self.docs.get_mut(&doc_id) else {
+            return;
+        };
+        let eol = doc.buffer.line_ending().as_str().to_string();
+        let line_idx = doc.cursor.head.line as usize;
+        let line_text = doc.buffer.line_without_newline(line_idx).unwrap_or_default();
+        let indent: String = line_text
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+
+        let head_byte = doc.buffer.point_to_byte(doc.cursor.head);
+        let line_start_byte = doc.buffer.point_to_byte(Point::new(line_idx as u32, 0));
+        let before_caret = doc
+            .buffer
+            .byte_slice(line_start_byte, head_byte)
+            .unwrap_or_default();
+        let trimmed_before = before_caret.trim_end();
+        let extra = if matches!(
+            trimmed_before.chars().last(),
+            Some('{' | ':' | '[' | '(')
+        ) {
+            "    "
+        } else {
+            ""
+        };
+
+        let next_byte = next_char_boundary(&doc.buffer, head_byte);
+        let after_ch = doc.buffer.byte_slice(head_byte, next_byte);
+        let expand_block = trimmed_before.ends_with('{') && after_ch.as_deref() == Some("}");
+
+        let before = doc.cursor;
+        if expand_block {
+            let insert_str = format!("{eol}{indent}    {eol}{indent}");
+            if let Ok(change) = doc.buffer.insert(head_byte, &insert_str) {
+                let mid = doc
+                    .buffer
+                    .byte_to_point(head_byte + eol.len() + indent.len() + 4);
+                doc.cursor = Cursor::new(mid);
+                doc.undo.push(EditRecord {
+                    start_byte: head_byte,
+                    old_text: String::new(),
+                    new_text: insert_str,
+                    cursor_before: before,
+                    cursor_after: doc.cursor,
+                });
+                if let Some(syn) = doc.syntax.as_mut() {
+                    let _ = syn.apply_edit(&doc.buffer, &change);
+                }
+                self.tabs.set_dirty(doc_id, doc.buffer.is_dirty());
+            }
+        } else {
+            let insert_str = format!("{eol}{indent}{extra}");
+            let start_byte = if doc.cursor.has_selection() {
+                doc.buffer.point_to_byte(doc.cursor.selection_range().start)
+            } else {
+                head_byte
+            };
+            let end_byte = if doc.cursor.has_selection() {
+                doc.buffer.point_to_byte(doc.cursor.selection_range().end)
+            } else {
+                head_byte
+            };
+            let old_text = doc
+                .buffer
+                .byte_slice(start_byte, end_byte)
+                .unwrap_or_default();
+            if let Ok(change) = doc.buffer.replace(start_byte, end_byte, &insert_str) {
+                let new_pos = doc.buffer.byte_to_point(start_byte + insert_str.len());
+                doc.cursor = Cursor::new(new_pos);
+                doc.undo.push(EditRecord {
+                    start_byte,
+                    old_text,
+                    new_text: insert_str,
+                    cursor_before: before,
+                    cursor_after: doc.cursor,
+                });
+                if let Some(syn) = doc.syntax.as_mut() {
+                    let _ = syn.apply_edit(&doc.buffer, &change);
+                }
+                self.tabs.set_dirty(doc_id, doc.buffer.is_dirty());
+            }
+        }
+    }
+
+    fn toggle_line_comment(&mut self) {
+        let Some(doc_id) = self.tabs.active_tab().map(|t| t.document_id) else {
+            return;
+        };
+        let Some(doc) = self.docs.get_mut(&doc_id) else {
+            return;
+        };
+        let lang = doc.buffer.language_id();
+        let (prefix, suffix) = match lang {
+            "python" | "toml" | "shellscript" | "powershell" | "yaml" => ("# ", ""),
+            "html" | "xml" => ("<!-- ", " -->"),
+            _ => ("// ", ""),
+        };
+        let (start_line, end_line) = if doc.cursor.has_selection() {
+            let r = doc.cursor.selection_range();
+            (r.start.line as usize, r.end.line as usize)
+        } else {
+            let l = doc.cursor.head.line as usize;
+            (l, l)
+        };
+
+        let start_byte = doc.buffer.point_to_byte(Point::new(start_line as u32, 0));
+        let end_line_len = doc
+            .buffer
+            .line_without_newline(end_line)
+            .map(|s| s.len())
+            .unwrap_or(0);
+        let end_byte = doc
+            .buffer
+            .point_to_byte(Point::new(end_line as u32, end_line_len as u32));
+        let eol = doc.buffer.line_ending().as_str();
+
+        let lines: Vec<String> = (start_line..=end_line)
+            .map(|l| doc.buffer.line_without_newline(l).unwrap_or_default())
+            .collect();
+        let all_commented = lines.iter().all(|l| {
+            let t = l.trim_start();
+            t.starts_with(prefix.trim_end()) && (suffix.is_empty() || t.ends_with(suffix.trim_start()))
+        });
+
+        let transformed: Vec<String> = lines
+            .into_iter()
+            .map(|l| {
+                if all_commented {
+                    let lead_len = l.len() - l.trim_start().len();
+                    let lead = &l[..lead_len];
+                    let body = l[lead_len..].strip_prefix(prefix)
+                        .or_else(|| l[lead_len..].strip_prefix(prefix.trim_end()))
+                        .unwrap_or(&l[lead_len..]);
+                    let body = if !suffix.is_empty() {
+                        body.strip_suffix(suffix)
+                            .or_else(|| body.strip_suffix(suffix.trim_start()))
+                            .unwrap_or(body)
+                    } else {
+                        body
+                    };
+                    format!("{lead}{body}")
+                } else {
+                    format!("{prefix}{l}{suffix}")
+                }
+            })
+            .collect();
+
+        let new_text = transformed.join(eol);
+        let old_text = doc
+            .buffer
+            .byte_slice(start_byte, end_byte)
+            .unwrap_or_default();
+        let before = doc.cursor;
+        if let Ok(change) = doc.buffer.replace(start_byte, end_byte, &new_text) {
+            doc.undo.push(EditRecord {
+                start_byte,
+                old_text,
+                new_text,
+                cursor_before: before,
+                cursor_after: doc.cursor,
+            });
+            if let Some(syn) = doc.syntax.as_mut() {
+                let _ = syn.apply_edit(&doc.buffer, &change);
+            }
+            self.tabs.set_dirty(doc_id, doc.buffer.is_dirty());
+        }
+    }
+
+    fn duplicate_line_or_selection(&mut self) {
+        let Some(doc_id) = self.tabs.active_tab().map(|t| t.document_id) else {
+            return;
+        };
+        let Some(doc) = self.docs.get_mut(&doc_id) else {
+            return;
+        };
+        let eol = doc.buffer.line_ending().as_str().to_string();
+        let before = doc.cursor;
+        let line_idx = doc.cursor.head.line as usize;
+        let line_text = doc.buffer.line_without_newline(line_idx).unwrap_or_default();
+        let insert_at = doc
+            .buffer
+            .point_to_byte(Point::new(line_idx as u32, line_text.len() as u32));
+        let dup = format!("{eol}{line_text}");
+        if let Ok(change) = doc.buffer.insert(insert_at, &dup) {
+            doc.cursor = Cursor::new(Point::new((line_idx + 1) as u32, doc.cursor.head.column));
+            doc.undo.push(EditRecord {
+                start_byte: insert_at,
+                old_text: String::new(),
+                new_text: dup,
+                cursor_before: before,
+                cursor_after: doc.cursor,
+            });
+            if let Some(syn) = doc.syntax.as_mut() {
+                let _ = syn.apply_edit(&doc.buffer, &change);
+            }
+            self.tabs.set_dirty(doc_id, doc.buffer.is_dirty());
+        }
+    }
+
+    fn move_lines(&mut self, dir: isize) {
+        let Some(doc_id) = self.tabs.active_tab().map(|t| t.document_id) else {
+            return;
+        };
+        let Some(doc) = self.docs.get_mut(&doc_id) else {
+            return;
+        };
+        let line_count = doc.buffer.line_count();
+        let cur_line = doc.cursor.head.line as usize;
+        let target_line = cur_line as isize + dir;
+        if target_line < 0 || target_line >= line_count as isize {
+            return;
+        }
+        let target_line = target_line as usize;
+        let (a, b) = if cur_line < target_line {
+            (cur_line, target_line)
+        } else {
+            (target_line, cur_line)
+        };
+        let eol = doc.buffer.line_ending().as_str().to_string();
+        let la = doc.buffer.line_without_newline(a).unwrap_or_default();
+        let lb = doc.buffer.line_without_newline(b).unwrap_or_default();
+        let start_byte = doc.buffer.point_to_byte(Point::new(a as u32, 0));
+        let end_byte = doc
+            .buffer
+            .point_to_byte(Point::new(b as u32, lb.len() as u32));
+        let old_text = doc
+            .buffer
+            .byte_slice(start_byte, end_byte)
+            .unwrap_or_default();
+        let new_text = format!("{lb}{eol}{la}");
+        let before = doc.cursor;
+        if let Ok(change) = doc.buffer.replace(start_byte, end_byte, &new_text) {
+            doc.cursor = Cursor::new(Point::new(target_line as u32, doc.cursor.head.column));
+            doc.undo.push(EditRecord {
+                start_byte,
+                old_text,
+                new_text,
+                cursor_before: before,
+                cursor_after: doc.cursor,
+            });
+            if let Some(syn) = doc.syntax.as_mut() {
+                let _ = syn.apply_edit(&doc.buffer, &change);
+            }
+            self.tabs.set_dirty(doc_id, doc.buffer.is_dirty());
+        }
+    }
+
     fn active_doc(&self) -> Option<&OpenDoc> {
         let id = self.tabs.active_tab()?.document_id;
         self.docs.get(&id)
@@ -2215,6 +4012,16 @@ fn toolbar_button<'a>(label: &'a str, msg: Message, theme: &Theme) -> Element<'a
         })
         .on_press(msg)
         .into()
+}
+
+fn collect_nodes(nodes: &[FileNode], out: &mut Vec<PathBuf>) {
+    for n in nodes {
+        if n.is_dir {
+            collect_nodes(&n.children, out);
+        } else {
+            out.push(n.path.clone());
+        }
+    }
 }
 
 fn register_builtin_commands(reg: &mut CommandRegistry, lang: UiLang) {

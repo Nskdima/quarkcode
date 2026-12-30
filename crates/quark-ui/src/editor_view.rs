@@ -5,13 +5,12 @@ use iced::advanced::text::{self, Paragraph as _};
 use iced::mouse;
 use iced::widget::canvas::{self, Event, Frame, Geometry, Path, Stroke, Text};
 use iced::{Font, Point as IcedPoint, Rectangle, Renderer, Size, Theme as IcedTheme};
-use quark_core::{Buffer, Cursor, Point, RgbColor, SyntaxToken, Theme};
+use quark_core::{Buffer, Cursor, Diagnostic, Point, RgbColor, Severity, SyntaxToken, Theme};
 use quark_syntax::{HighlightSpan, LanguageRegistry, SyntaxDocument};
 
 use crate::app::Message;
 use crate::colors::{to_iced, to_iced_alpha};
 
-pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_HEIGHT: f32 = 22.0;
 pub const GUTTER_WIDTH: f32 = 58.0;
 pub const TEXT_PADDING_LEFT: f32 = 14.0;
@@ -57,16 +56,23 @@ pub struct EditorView<'a> {
     pub shift_held: bool,
     pub find_matches: &'a [(usize, usize)],
     pub active_match: Option<usize>,
+    pub font_size: f32,
+    pub diagnostics: &'a [Diagnostic],
 }
 
 impl<'a> EditorView<'a> {
+    fn line_height(&self) -> f32 {
+        (self.font_size * 1.57).round().max(14.0)
+    }
+
     fn text_origin_x(&self) -> f32 {
         GUTTER_WIDTH + TEXT_PADDING_LEFT
     }
 
     fn position_to_point(&self, pos: IcedPoint, char_width: f32) -> Point {
+        let lh = self.line_height();
         let line_count = self.buffer.line_count().max(1);
-        let clicked_line = ((pos.y / LINE_HEIGHT) + self.scroll_line).floor().max(0.0) as usize;
+        let clicked_line = ((pos.y / lh) + self.scroll_line).floor().max(0.0) as usize;
         let line = clicked_line.min(line_count - 1);
 
         let text_x = (pos.x - self.text_origin_x()).max(0.0);
@@ -79,7 +85,7 @@ impl<'a> EditorView<'a> {
 
     fn scrollbar_thumb_rect(&self, bounds: Rectangle) -> Option<(f32, f32, f32)> {
         let line_count = self.buffer.line_count().max(1) as f32;
-        let visible_rows = (bounds.height / LINE_HEIGHT).max(1.0);
+        let visible_rows = (bounds.height / self.line_height()).max(1.0);
         let track_h = bounds.height;
         let ratio = (visible_rows / line_count).min(1.0);
         let thumb_h = (track_h * ratio).max(28.0).min(track_h);
@@ -109,7 +115,8 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> (canvas::event::Status, Option<Message>) {
-        let visible_rows = (bounds.height / LINE_HEIGHT).ceil().max(1.0) as usize;
+        let lh = self.line_height();
+        let visible_rows = (bounds.height / lh).ceil().max(1.0) as usize;
         state.last_viewport_rows.set(visible_rows);
 
         match event {
@@ -283,8 +290,9 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
 
         // Measure the exact monospace glyph width from the actual system font once per draw
         // (100-char sample avoids rounding drift on Consolas / Courier New / Cascadia Mono).
+        let lh = self.line_height();
         let sample = "M".repeat(100);
-        let char_width = measure_text_width(&sample);
+        let char_width = measure_text_width(&sample, self.font_size, lh);
         let exact_cw = if char_width > 1.0 {
             char_width / 100.0
         } else {
@@ -320,9 +328,9 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
 
         let line_count = self.buffer.line_count().max(1);
         let first_line = (self.scroll_line.floor().max(0.0) as usize).min(line_count - 1);
-        let visible_rows = (bounds.height / LINE_HEIGHT).ceil() as usize + 2;
+        let visible_rows = (bounds.height / lh).ceil() as usize + 2;
         let last_line = (first_line + visible_rows).min(line_count);
-        let sub_offset_y = (self.scroll_line - self.scroll_line.floor()) * LINE_HEIGHT;
+        let sub_offset_y = (self.scroll_line - self.scroll_line.floor()) * lh;
 
         // Compute syntax spans only for visible lines.
         let spans: Vec<HighlightSpan> = self
@@ -340,7 +348,7 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
         let mut span_idx = 0usize;
 
         for line_idx in first_line..last_line {
-            let y = (line_idx - first_line) as f32 * LINE_HEIGHT - sub_offset_y;
+            let y = (line_idx - first_line) as f32 * lh - sub_offset_y;
             let line_start_byte = self.buffer.point_to_byte(Point::new(line_idx as u32, 0));
             let line_text = self.buffer.line_without_newline(line_idx).unwrap_or_default();
             let line_end_byte = line_start_byte + line_text.len();
@@ -349,7 +357,7 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
             if line_idx as u32 == self.cursor.head.line {
                 frame.fill_rectangle(
                     IcedPoint::new(GUTTER_WIDTH + 1.0, y),
-                    Size::new((content_width - GUTTER_WIDTH - 1.0).max(0.0), LINE_HEIGHT),
+                    Size::new((content_width - GUTTER_WIDTH - 1.0).max(0.0), lh),
                     to_iced(self.theme.active_line_bg),
                 );
             }
@@ -371,7 +379,40 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
                 } else {
                     to_iced_alpha(self.theme.warning, 0.20)
                 };
-                frame.fill_rectangle(IcedPoint::new(mx, y + 1.0), Size::new(mw, LINE_HEIGHT - 2.0), color);
+                frame.fill_rectangle(IcedPoint::new(mx, y + 1.0), Size::new(mw, lh - 2.0), color);
+            }
+
+            // Inline LSP diagnostic underlines
+            for diag in self.diagnostics {
+                let l = line_idx as u32;
+                if l < diag.range.start.line || l > diag.range.end.line {
+                    continue;
+                }
+                let start_col = if l == diag.range.start.line {
+                    diag.range.start.column as usize
+                } else {
+                    0
+                };
+                let end_col = if l == diag.range.end.line {
+                    (diag.range.end.column as usize).max(start_col + 1)
+                } else {
+                    line_text.chars().count().max(start_col + 1)
+                };
+                let dx = text_origin_x + start_col as f32 * exact_cw;
+                let dw = ((end_col.saturating_sub(start_col)) as f32 * exact_cw).max(exact_cw);
+                let color = match diag.severity {
+                    Severity::Error => self.theme.error,
+                    Severity::Warning => self.theme.warning,
+                    Severity::Info => self.theme.accent,
+                };
+                let ul = Path::line(
+                    IcedPoint::new(dx, y + lh - 2.0),
+                    IcedPoint::new(dx + dw, y + lh - 2.0),
+                );
+                frame.stroke(
+                    &ul,
+                    Stroke::default().with_color(to_iced(color)).with_width(1.6),
+                );
             }
 
             // Selection highlight for this line
@@ -415,7 +456,7 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
                 content: format!("{:>4}", line_idx + 1),
                 position: IcedPoint::new(10.0, y + 3.0),
                 color: to_iced(num_color),
-                size: FONT_SIZE.into(),
+                size: self.font_size.into(),
                 font: Font::MONOSPACE,
                 ..Text::default()
             });
@@ -458,6 +499,7 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
                         char_col,
                         exact_cw,
                         y,
+                        self.font_size,
                         self.theme.foreground,
                     );
                     char_col += seg.chars().count();
@@ -471,7 +513,16 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
                 {
                     let seg = &line_text[clamped_start..rel_end];
                     let color = self.theme.token_color(s.token);
-                    draw_segment(&mut frame, seg, text_origin_x, char_col, exact_cw, y, color);
+                    draw_segment(
+                        &mut frame,
+                        seg,
+                        text_origin_x,
+                        char_col,
+                        exact_cw,
+                        y,
+                        self.font_size,
+                        color,
+                    );
                     char_col += seg.chars().count();
                     local_cursor = rel_end;
                 }
@@ -484,7 +535,16 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
                 } else {
                     self.theme.foreground
                 };
-                draw_segment(&mut frame, seg, text_origin_x, char_col, exact_cw, y, color);
+                draw_segment(
+                    &mut frame,
+                    seg,
+                    text_origin_x,
+                    char_col,
+                    exact_cw,
+                    y,
+                    self.font_size,
+                    color,
+                );
             }
 
             // Blinking caret on active line
@@ -494,7 +554,7 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
                 let cx = text_origin_x + caret_chars as f32 * exact_cw;
                 frame.fill_rectangle(
                     IcedPoint::new(cx, y + 2.0),
-                    Size::new(2.0, LINE_HEIGHT - 4.0),
+                    Size::new(2.0, lh - 4.0),
                     to_iced(self.theme.accent),
                 );
             }
@@ -528,13 +588,13 @@ impl<'a> canvas::Program<Message> for EditorView<'a> {
     }
 }
 
-fn measure_text_width(content: &str) -> f32 {
+fn measure_text_width(content: &str, font_size: f32, line_height: f32) -> f32 {
     type P = <Renderer as text::Renderer>::Paragraph;
     let paragraph = P::with_text(text::Text {
         content,
         bounds: Size::INFINITY,
-        size: FONT_SIZE.into(),
-        line_height: LINE_HEIGHT.into(),
+        size: font_size.into(),
+        line_height: line_height.into(),
         font: Font::MONOSPACE,
         horizontal_alignment: iced::alignment::Horizontal::Left,
         vertical_alignment: iced::alignment::Vertical::Top,
@@ -551,6 +611,7 @@ fn draw_segment(
     char_col: usize,
     char_width: f32,
     y: f32,
+    font_size: f32,
     color: RgbColor,
 ) {
     if text.is_empty() {
@@ -561,7 +622,7 @@ fn draw_segment(
         content: text.to_string(),
         position: IcedPoint::new(x, y + 3.0),
         color: to_iced(color),
-        size: FONT_SIZE.into(),
+        size: font_size.into(),
         font: Font::MONOSPACE,
         ..Text::default()
     });

@@ -12,8 +12,10 @@ plugins-wasm = ["dep:wasmtime"]
 quark-core.workspace = true
 quark-plugin-api.workspace = true
 dirs.workspace = true
+serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+ureq.workspace = true
 zip.workspace = true
 wasmtime = { workspace = true, optional = true }

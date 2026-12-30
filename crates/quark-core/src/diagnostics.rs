@@ -47,6 +47,10 @@ impl DiagnosticStore {
         self.by_uri.get(uri).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    pub fn all(&self) -> impl Iterator<Item = &Diagnostic> {
+        self.by_uri.values().flat_map(|v| v.iter())
+    }
+
     pub fn counts(&self) -> (usize, usize) {
         let mut errors = 0;
         let mut warnings = 0;
