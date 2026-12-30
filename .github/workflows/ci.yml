@@ -10,8 +10,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    runs-on: windows-latest
+  check-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -19,14 +24,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libasound2-dev
+
       - name: Check workspace
         run: cargo check --workspace
 
       - name: Run core tests
         run: cargo test -p quark-core -p quark-syntax -p quark-lsp -p quark-plugin-api -p quark-plugin-host
 
-      - name: Build quark-app
-        run: cargo build -p quark-app --release
-
       - name: Check wasm plugin host feature
         run: cargo check -p quark-plugin-host --features plugins-wasm
+
+      - name: Build quark-app
+        run: cargo build -p quark-app --release
