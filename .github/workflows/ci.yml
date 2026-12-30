@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace
+        run: cargo check --workspace
+
+      - name: Run core tests
+        run: cargo test -p quark-core -p quark-syntax -p quark-lsp -p quark-plugin-api -p quark-plugin-host
+
+      - name: Build quark-app
+        run: cargo build -p quark-app --release
+
+      - name: Check wasm plugin host feature
+        run: cargo check -p quark-plugin-host --features plugins-wasm
