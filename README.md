@@ -75,4 +75,4 @@ cargo test -p quark-core -p quark-syntax -p quark-lsp -p quark-plugin-api -p qua
 
 ## Лицензия
 
-[MIT](./LICENSE)
+[MPL-2.0](./LICENSE)
