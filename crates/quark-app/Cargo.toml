@@ -1,0 +1,19 @@
+[package]
+name = "quark-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+plugins-wasm = ["quark-plugin-host/plugins-wasm", "quark-ui/plugins-wasm"]
+
+[dependencies]
+quark-core.workspace = true
+quark-syntax.workspace = true
+quark-lsp.workspace = true
+quark-plugin-host.workspace = true
+quark-ui.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

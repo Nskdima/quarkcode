@@ -1,0 +1,19 @@
+[package]
+name = "quark-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+plugins-wasm = ["dep:wasmtime"]
+
+[dependencies]
+quark-core.workspace = true
+quark-plugin-api.workspace = true
+dirs.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zip.workspace = true
+wasmtime = { workspace = true, optional = true }
