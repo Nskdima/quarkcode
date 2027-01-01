@@ -13,6 +13,10 @@ pub struct EditorConfig {
     pub font_size: f32,
     #[serde(default)]
     pub last_workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
 }
 
 fn default_language() -> String {
@@ -27,6 +31,10 @@ fn default_font_size() -> f32 {
     14.0
 }
 
+fn default_mcp_port() -> u16 {
+    49152
+}
+
 impl Default for EditorConfig {
     fn default() -> Self {
         Self {
@@ -34,6 +42,8 @@ impl Default for EditorConfig {
             theme: default_theme(),
             font_size: default_font_size(),
             last_workspace: None,
+            mcp_enabled: false,
+            mcp_port: default_mcp_port(),
         }
     }
 }
@@ -75,6 +85,8 @@ mod tests {
             theme: "tokyo-night".to_string(),
             font_size: 16.5,
             last_workspace: Some(PathBuf::from("C:/demo")),
+            mcp_enabled: true,
+            mcp_port: 49200,
         };
         cfg.save_to_path(&file).unwrap();
         let loaded = EditorConfig::load_from_path(&file);

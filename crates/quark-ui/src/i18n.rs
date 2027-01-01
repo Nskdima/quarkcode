@@ -276,6 +276,55 @@ impl Strings {
         }
     }
 
+    pub fn settings_mcp(self) -> &'static str {
+        match self.lang {
+            UiLang::Ru => "MCP-сервер (localhost)",
+            UiLang::En => "MCP Server (localhost)",
+        }
+    }
+
+    pub fn mcp_enable_btn(self) -> &'static str {
+        match self.lang {
+            UiLang::Ru => "Включить",
+            UiLang::En => "Enable",
+        }
+    }
+
+    pub fn mcp_disable_btn(self) -> &'static str {
+        match self.lang {
+            UiLang::Ru => "Выключить",
+            UiLang::En => "Disable",
+        }
+    }
+
+    pub fn mcp_copy_config_btn(self) -> &'static str {
+        match self.lang {
+            UiLang::Ru => "Скопировать MCP-конфиг",
+            UiLang::En => "Copy MCP Config",
+        }
+    }
+
+    pub fn mcp_copied_notice(self) -> &'static str {
+        match self.lang {
+            UiLang::Ru => "MCP-конфиг скопирован в буфер обмена",
+            UiLang::En => "MCP config copied to clipboard",
+        }
+    }
+
+    pub fn mcp_started_notice(self) -> &'static str {
+        match self.lang {
+            UiLang::Ru => "MCP-сервер запущен",
+            UiLang::En => "MCP server started",
+        }
+    }
+
+    pub fn mcp_stopped_notice(self) -> &'static str {
+        match self.lang {
+            UiLang::Ru => "MCP-сервер остановлен",
+            UiLang::En => "MCP server stopped",
+        }
+    }
+
     pub fn quick_open_placeholder(self) -> &'static str {
         match self.lang {
             UiLang::Ru => "Открыть файл по имени…",
@@ -422,6 +471,7 @@ impl Strings {
                 ("core.duplicateLine", "Дублировать строку (Ctrl+D)", "Правка"),
                 ("core.moveLineUp", "Переместить строку вверх (Alt+Up)", "Правка"),
                 ("core.moveLineDown", "Переместить строку вниз (Alt+Down)", "Правка"),
+                ("core.toggleMcp", "Включить/выключить MCP-сервер", "Расширения"),
             ],
             UiLang::En => &[
                 ("core.openFolder", "Open Folder…", "File"),
@@ -448,6 +498,7 @@ impl Strings {
                 ("core.duplicateLine", "Duplicate Line (Ctrl+D)", "Edit"),
                 ("core.moveLineUp", "Move Line Up (Alt+Up)", "Edit"),
                 ("core.moveLineDown", "Move Line Down (Alt+Down)", "Edit"),
+                ("core.toggleMcp", "Toggle MCP Server", "Extensions"),
             ],
         }
     }

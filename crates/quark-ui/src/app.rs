@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iced::keyboard::{
@@ -20,6 +21,7 @@ use quark_core::{
     Workspace,
 };
 use quark_lsp::{LspClient, LspEvent, LspServerSpec};
+use quark_mcp::{McpRequest, McpServerHandle, client_config_snippet};
 use quark_plugin_api::{PluginLspSpec, PluginUiCommand};
 use quark_plugin_host::{
     CatalogEntry, DEFAULT_CATALOG_URL, PluginHost, default_plugins_dir, fetch_catalog,
@@ -56,6 +58,17 @@ const DEFAULT_VIEWPORT_ROWS: f32 = 28.0;
 
 fn config_file_path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("QuarkCode").join("config.json"))
+}
+
+#[derive(Clone)]
+pub struct McpStartResult(
+    Arc<Mutex<Option<(McpServerHandle, mpsc::UnboundedReceiver<McpRequest>)>>>,
+);
+
+impl std::fmt::Debug for McpStartResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("McpStartResult")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +135,11 @@ pub enum Message {
     ConfirmCloseDiscard(TabId),
     ConfirmCloseCancel,
     GitUpdated(GitSnapshot),
+    ToggleMcp,
+    StartMcp,
+    McpStarted(Result<McpStartResult, String>),
+    PollMcp,
+    CopyMcpConfig,
     EditorClick {
         point: Point,
         click_count: u8,
@@ -188,6 +206,10 @@ pub struct QuarkApp {
     lsp_specs: Vec<LspServerSpec>,
     lsp_clients: HashMap<String, LspClient>,
     lsp_receivers: Vec<mpsc::UnboundedReceiver<LspEvent>>,
+    mcp_enabled: bool,
+    mcp_port: u16,
+    mcp_handle: Option<McpServerHandle>,
+    mcp_rx: Option<mpsc::UnboundedReceiver<McpRequest>>,
     caret_visible: bool,
     shift_held: bool,
     status_notice: Option<String>,
@@ -256,6 +278,10 @@ impl QuarkApp {
             lsp_specs: Vec::new(),
             lsp_clients: HashMap::new(),
             lsp_receivers: Vec::new(),
+            mcp_enabled: cfg.mcp_enabled,
+            mcp_port: cfg.mcp_port,
+            mcp_handle: None,
+            mcp_rx: None,
             caret_visible: true,
             shift_held: false,
             status_notice: None,
@@ -331,7 +357,13 @@ fn main() {
             app.git = query_git_snapshot(&root);
         }
 
-        (app, Task::none())
+        let init_task = if app.mcp_enabled {
+            Task::done(Message::StartMcp)
+        } else {
+            Task::none()
+        };
+
+        (app, init_task)
     }
 
     pub fn title(&self) -> String {
@@ -345,10 +377,14 @@ fn main() {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([
+        let mut subs = vec![
             event::listen().map(Message::EventOccurred),
             time::every(Duration::from_millis(530)).map(|_| Message::CaretBlink),
-        ])
+        ];
+        if self.mcp_rx.is_some() {
+            subs.push(time::every(Duration::from_millis(50)).map(|_| Message::PollMcp));
+        }
+        Subscription::batch(subs)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -418,6 +454,77 @@ fn main() {
             }
             Message::GitUpdated(snap) => {
                 self.git = snap;
+            }
+            Message::ToggleMcp => {
+                let s = Strings::new(self.lang);
+                if self.mcp_handle.is_some() {
+                    self.mcp_handle = None;
+                    self.mcp_rx = None;
+                    self.mcp_enabled = false;
+                    self.save_config();
+                    self.status_notice = Some(s.mcp_stopped_notice().to_string());
+                } else {
+                    self.mcp_enabled = true;
+                    self.save_config();
+                    return Task::done(Message::StartMcp);
+                }
+            }
+            Message::StartMcp => {
+                if self.mcp_handle.is_some() {
+                    return Task::none();
+                }
+                let port = self.mcp_port;
+                return Task::perform(
+                    async move {
+                        quark_mcp::start_server(port)
+                            .await
+                            .map(|pair| McpStartResult(Arc::new(Mutex::new(Some(pair)))))
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::McpStarted,
+                );
+            }
+            Message::McpStarted(res) => match res {
+                Ok(payload) => {
+                    if let Some((handle, rx)) =
+                        payload.0.lock().ok().and_then(|mut g| g.take())
+                    {
+                        let url = handle.url();
+                        self.mcp_port = handle.port();
+                        self.mcp_handle = Some(handle);
+                        self.mcp_rx = Some(rx);
+                        let s = Strings::new(self.lang);
+                        self.status_notice =
+                            Some(format!("{}: {url}", s.mcp_started_notice()));
+                    }
+                }
+                Err(err) => {
+                    self.mcp_enabled = false;
+                    self.save_config();
+                    self.status_notice = Some(err);
+                }
+            },
+            Message::PollMcp => {
+                let mut pending = Vec::new();
+                if let Some(rx) = self.mcp_rx.as_mut() {
+                    while let Ok(req) = rx.try_recv() {
+                        pending.push(req);
+                    }
+                }
+                let mut tasks = Vec::new();
+                for req in pending {
+                    if let Some(task) = self.handle_mcp_request(req) {
+                        tasks.push(task);
+                    }
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
+                }
+            }
+            Message::CopyMcpConfig => {
+                let s = Strings::new(self.lang);
+                self.status_notice = Some(s.mcp_copied_notice().to_string());
+                return clipboard::write(client_config_snippet(self.mcp_port));
             }
             Message::ToggleQuickOpen => {
                 self.quick_open = !self.quick_open;
@@ -1912,10 +2019,83 @@ fn main() {
             .spacing(8)
         };
 
+        let mcp_row = {
+            let is_on = self.mcp_handle.is_some();
+            let status_color = if is_on {
+                quark_core::RgbColor::new(152, 195, 121)
+            } else {
+                theme.muted
+            };
+            let status_text = if is_on {
+                format!("http://127.0.0.1:{}/mcp", self.mcp_port)
+            } else {
+                "off".to_string()
+            };
+            let toggle_label = if is_on {
+                s.mcp_disable_btn()
+            } else {
+                s.mcp_enable_btn()
+            };
+            let toggle_bg = if is_on {
+                to_iced_alpha(theme.error, 0.20)
+            } else {
+                to_iced_alpha(accent, 0.22)
+            };
+            let toggle_border = if is_on { theme.error } else { accent };
+            let fg = theme.foreground;
+
+            column![
+                row![
+                    text(s.settings_mcp()).size(13).color(to_iced(fg)),
+                    container(text("")).width(Length::Fill),
+                    text(status_text).size(11).color(to_iced(status_color)),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    button(text(toggle_label).size(12).color(to_iced(fg)))
+                        .padding([5, 12])
+                        .style(move |_, _| button::Style {
+                            background: Some(toggle_bg.into()),
+                            text_color: to_iced(fg),
+                            border: Border {
+                                color: to_iced(toggle_border),
+                                width: 1.0,
+                                radius: 5.0.into(),
+                            },
+                            ..Default::default()
+                        })
+                        .on_press(Message::ToggleMcp),
+                    button(text(s.mcp_copy_config_btn()).size(12).color(to_iced(fg)))
+                        .padding([5, 12])
+                        .style(move |_, _| button::Style {
+                            background: Some(to_iced(theme.background).into()),
+                            text_color: to_iced(fg),
+                            border: Border {
+                                color: to_iced(card_border),
+                                width: 1.0,
+                                radius: 5.0.into(),
+                            },
+                            ..Default::default()
+                        })
+                        .on_press(Message::CopyMcpConfig),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+        };
+
         let card = container(
-            column![header, horizontal_rule(1), lang_row, font_row, theme_row]
-                .spacing(14)
-                .padding(16),
+            column![
+                header,
+                horizontal_rule(1),
+                lang_row,
+                font_row,
+                theme_row,
+                horizontal_rule(1),
+                mcp_row,
+            ]
+            .spacing(14)
+            .padding(16),
         )
         .width(520)
         .style(move |_| container::Style {
@@ -2440,7 +2620,26 @@ fn main() {
         })
         .on_press(Message::ToggleProblems);
 
-        let mut left = row![problems_btn]
+        let mcp_running = self.mcp_handle.is_some();
+        let mcp_label = if mcp_running {
+            format!("MCP: :{}", self.mcp_port)
+        } else {
+            "MCP: off".to_string()
+        };
+        let mcp_color = if mcp_running {
+            quark_core::RgbColor::new(152, 195, 121)
+        } else {
+            theme.muted
+        };
+        let mcp_btn = button(text(mcp_label).size(11).color(to_iced(mcp_color)))
+            .padding([0, 4])
+            .style(|_, _| button::Style {
+                background: None,
+                ..Default::default()
+            })
+            .on_press(Message::ToggleMcp);
+
+        let mut left = row![problems_btn, container(vertical_rule(1)).height(12), mcp_btn]
             .spacing(10)
             .align_y(Alignment::Center);
 
@@ -2521,6 +2720,8 @@ fn main() {
                 theme: self.theme_id.clone(),
                 font_size: self.font_size,
                 last_workspace: self.workspace.as_ref().map(|ws| ws.root().to_path_buf()),
+                mcp_enabled: self.mcp_enabled,
+                mcp_port: self.mcp_port,
             };
             let _ = cfg.save_to_path(&path);
         }
@@ -2759,6 +2960,7 @@ fn main() {
             "core.duplicateLine" => self.duplicate_line_or_selection(),
             "core.moveLineUp" => self.move_lines(-1),
             "core.moveLineDown" => self.move_lines(1),
+            "core.toggleMcp" => return Task::done(Message::ToggleMcp),
             other => {
                 let active_buf = self.active_doc().map(|d| d.buffer.clone());
                 let dispatched = self
@@ -3991,6 +4193,416 @@ fn main() {
         for id in exited {
             self.lsp_clients.remove(&id);
         }
+    }
+
+    fn resolve_workspace_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let candidate = Path::new(raw);
+        let ws_root = self.workspace.as_ref().map(|w| w.root());
+        let joined = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(root) = ws_root {
+            root.join(candidate)
+        } else {
+            return Err("No workspace is currently open".to_string());
+        };
+
+        if let Some(root) = ws_root {
+            let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let target_canon = joined
+                .canonicalize()
+                .map_err(|e| format!("Cannot resolve path '{}': {e}", joined.display()))?;
+            if !target_canon.starts_with(&root_canon) {
+                return Err(format!(
+                    "Path '{}' is outside the workspace root",
+                    raw
+                ));
+            }
+            return Ok(target_canon);
+        }
+
+        Ok(joined)
+    }
+
+    fn handle_mcp_request(&mut self, req: McpRequest) -> Option<Task<Message>> {
+        use serde_json::json;
+
+        let McpRequest {
+            tool_name,
+            arguments,
+            respond,
+        } = req;
+
+        if tool_name == "run_terminal_command" {
+            let cmd = arguments
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if cmd.is_empty() {
+                let _ = respond.send(Err("Missing non-empty 'command' argument".to_string()));
+                return None;
+            }
+            let cwd = self
+                .workspace
+                .as_ref()
+                .map(|ws| ws.root().to_path_buf())
+                .or_else(|| {
+                    self.active_doc()
+                        .and_then(|d| d.buffer.path())
+                        .and_then(|p| p.parent())
+                        .map(|p| p.to_path_buf())
+                })
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            self.terminal_open = true;
+            self.problems_open = false;
+            self.terminal_running = true;
+
+            let respond = Arc::new(Mutex::new(Some(respond)));
+            let cmd_for_reply = cmd.clone();
+            return Some(Task::perform(
+                async move {
+                    let res = tokio::task::spawn_blocking(move || run_shell_command(&cmd, &cwd))
+                        .await
+                        .unwrap_or_else(|e| RunOutput {
+                            command_label: cmd_for_reply.clone(),
+                            output: format!("Task error: {e}"),
+                            success: false,
+                        });
+                    if let Some(tx) = respond.lock().ok().and_then(|mut g| g.take()) {
+                        let _ = tx.send(Ok(json!({
+                            "command": res.command_label,
+                            "success": res.success,
+                            "output": res.output,
+                        })));
+                    }
+                    res
+                },
+                Message::CommandFinished,
+            ));
+        }
+
+        let result: Result<serde_json::Value, String> = match tool_name.as_str() {
+            "get_workspace_info" => {
+                let (errors, warnings) = self.diagnostics.counts();
+                let active_tab = self.tabs.active_tab().map(|t| {
+                    json!({
+                        "title": t.title,
+                        "path": t.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        "dirty": t.dirty,
+                    })
+                });
+                Ok(json!({
+                    "workspace": self.workspace.as_ref().map(|w| w.root().to_string_lossy().into_owned()),
+                    "git_branch": self.git.branch,
+                    "open_tab_count": self.tabs.tabs().len(),
+                    "active_tab": active_tab,
+                    "diagnostics": { "errors": errors, "warnings": warnings },
+                }))
+            }
+            "list_open_tabs" => {
+                let active_id = self.tabs.active_id();
+                let tabs: Vec<_> = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "id": t.id.0,
+                            "title": t.title,
+                            "path": t.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                            "dirty": t.dirty,
+                            "active": Some(t.id) == active_id,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "tabs": tabs }))
+            }
+            "read_active_buffer" => {
+                let Some(doc) = self.active_doc() else {
+                    return {
+                        let _ = respond.send(Err("No active editor buffer".to_string()));
+                        None
+                    };
+                };
+                let total_lines = doc.buffer.line_count();
+                let start_line = arguments
+                    .get("start_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.max(1) as usize);
+                let end_line = arguments
+                    .get("end_line")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.max(1) as usize);
+                let content = match (start_line, end_line) {
+                    (Some(s), Some(e)) => {
+                        let s0 = s.saturating_sub(1).min(total_lines);
+                        let e0 = e.min(total_lines);
+                        let mut out = String::new();
+                        for l in s0..e0 {
+                            if let Some(line_str) = doc.buffer.line(l) {
+                                out.push_str(&line_str);
+                            }
+                        }
+                        out
+                    }
+                    _ => doc.buffer.as_string(),
+                };
+                Ok(json!({
+                    "path": doc.buffer.path().map(|p| p.to_string_lossy().into_owned()),
+                    "language_id": doc.buffer.language_id(),
+                    "dirty": doc.buffer.is_dirty(),
+                    "total_lines": total_lines,
+                    "content": content,
+                }))
+            }
+            "edit_active_buffer" => {
+                let replacement = arguments
+                    .get("replacement")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing 'replacement' string".to_string());
+                match replacement {
+                    Err(e) => Err(e),
+                    Ok(replacement) => {
+                        let Some(doc_id) = self.tabs.active_tab().map(|t| t.document_id) else {
+                            let _ = respond.send(Err("No active editor buffer".to_string()));
+                            return None;
+                        };
+                        let Some(doc) = self.docs.get_mut(&doc_id) else {
+                            let _ = respond.send(Err("Active document not found".to_string()));
+                            return None;
+                        };
+
+                        let target = arguments.get("target").and_then(|v| v.as_str());
+                        let start_line = arguments
+                            .get("start_line")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize);
+                        let end_line = arguments
+                            .get("end_line")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize);
+
+                        let range_res: Result<(usize, usize), String> = if let Some(t) = target {
+                            let full = doc.buffer.as_string();
+                            match full.find(t) {
+                                Some(start) => Ok((start, start + t.len())),
+                                None => Err("Target substring not found in active buffer".to_string()),
+                            }
+                        } else if let (Some(s1), Some(e1)) = (start_line, end_line) {
+                            let total = doc.buffer.line_count();
+                            if s1 < 1 || e1 < s1 || e1 > total {
+                                Err(format!(
+                                    "Invalid line range {s1}..={e1} (buffer has {total} lines)"
+                                ))
+                            } else {
+                                let start_byte =
+                                    doc.buffer.point_to_byte(Point::new((s1 - 1) as u32, 0));
+                                let end_line_len = doc
+                                    .buffer
+                                    .line_without_newline(e1 - 1)
+                                    .map(|s| s.len())
+                                    .unwrap_or(0);
+                                let end_byte = doc.buffer.point_to_byte(Point::new(
+                                    (e1 - 1) as u32,
+                                    end_line_len as u32,
+                                ));
+                                Ok((start_byte, end_byte))
+                            }
+                        } else {
+                            Err("Provide either 'target' or both 'start_line' and 'end_line'".to_string())
+                        };
+
+                        match range_res {
+                            Err(e) => Err(e),
+                            Ok((start_byte, end_byte)) => {
+                                let before = doc.cursor;
+                                let old_text = doc
+                                    .buffer
+                                    .byte_slice(start_byte, end_byte)
+                                    .unwrap_or_default();
+                                match doc.buffer.replace(start_byte, end_byte, replacement) {
+                                    Ok(change) => {
+                                        let new_pos =
+                                            doc.buffer.byte_to_point(start_byte + replacement.len());
+                                        doc.cursor = Cursor::new(new_pos);
+                                        doc.undo.push(EditRecord {
+                                            start_byte,
+                                            old_text,
+                                            new_text: replacement.to_string(),
+                                            cursor_before: before,
+                                            cursor_after: doc.cursor,
+                                        });
+                                        if let Some(syn) = doc.syntax.as_mut() {
+                                            let _ = syn.apply_edit(&doc.buffer, &change);
+                                        }
+                                        let line_count = doc.buffer.line_count();
+                                        let dirty = doc.buffer.is_dirty();
+                                        self.tabs.set_dirty(doc_id, dirty);
+                                        if self.find_open {
+                                            self.refresh_find_matches();
+                                        }
+                                        self.reset_caret_blink();
+                                        Ok(json!({
+                                            "ok": true,
+                                            "line_count": line_count,
+                                            "dirty": dirty,
+                                        }))
+                                    }
+                                    Err(err) => Err(err.to_string()),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "open_file" => {
+                let raw = arguments
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if raw.is_empty() {
+                    Err("Missing 'path' argument".to_string())
+                } else {
+                    match self.resolve_workspace_path(raw) {
+                        Err(e) => Err(e),
+                        Ok(path) => {
+                            if !path.is_file() {
+                                Err(format!("Not a file: '{}'", path.display()))
+                            } else {
+                                self.open_file(path.clone());
+                                if let Some(line_1) =
+                                    arguments.get("line").and_then(|v| v.as_u64())
+                                {
+                                    let target = line_1.saturating_sub(1) as u32;
+                                    if let Some(doc) = self.active_doc_mut() {
+                                        let max = doc.buffer.line_count().saturating_sub(1) as u32;
+                                        doc.cursor = Cursor::new(Point::new(target.min(max), 0));
+                                    }
+                                    self.ensure_cursor_visible();
+                                    self.reset_caret_blink();
+                                }
+                                Ok(json!({
+                                    "opened": true,
+                                    "path": path.to_string_lossy().into_owned(),
+                                }))
+                            }
+                        }
+                    }
+                }
+            }
+            "save_active_file" => {
+                let Some(doc_id) = self.tabs.active_tab().map(|t| t.document_id) else {
+                    let _ = respond.send(Err("No active editor buffer".to_string()));
+                    return None;
+                };
+                let path = self
+                    .docs
+                    .get(&doc_id)
+                    .and_then(|d| d.buffer.path().map(|p| p.to_path_buf()));
+                let Some(path) = path else {
+                    let _ = respond.send(Err(
+                        "Active buffer has no file path yet (use Save As in UI)".to_string(),
+                    ));
+                    return None;
+                };
+                self.save_active_doc(false);
+                let _ = respond.send(Ok(json!({
+                    "saved": true,
+                    "path": path.to_string_lossy().into_owned(),
+                })));
+                return Some(self.refresh_git_async());
+            }
+            "read_file" => {
+                let raw = arguments
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if raw.is_empty() {
+                    Err("Missing 'path' argument".to_string())
+                } else {
+                    match self.resolve_workspace_path(raw) {
+                        Err(e) => Err(e),
+                        Ok(path) => match std::fs::read_to_string(&path) {
+                            Ok(full) => {
+                                let lines: Vec<&str> = full.lines().collect();
+                                let total_lines = lines.len();
+                                let start_line = arguments
+                                    .get("start_line")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n.max(1) as usize);
+                                let end_line = arguments
+                                    .get("end_line")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n.max(1) as usize);
+                                let content = match (start_line, end_line) {
+                                    (Some(s), Some(e)) => {
+                                        let s0 = s.saturating_sub(1).min(total_lines);
+                                        let e0 = e.min(total_lines);
+                                        lines[s0..e0].join("\n")
+                                    }
+                                    _ => full,
+                                };
+                                Ok(json!({
+                                    "path": path.to_string_lossy().into_owned(),
+                                    "total_lines": total_lines,
+                                    "content": content,
+                                }))
+                            }
+                            Err(err) => Err(format!("Failed to read '{}': {err}", path.display())),
+                        },
+                    }
+                }
+            }
+            "get_diagnostics" => {
+                let items: Vec<_> = self
+                    .diagnostics
+                    .all()
+                    .map(|d| {
+                        let severity = match d.severity {
+                            Severity::Error => "error",
+                            Severity::Warning => "warning",
+                            Severity::Info => "info",
+                        };
+                        json!({
+                            "uri": d.uri,
+                            "line": d.range.start.line + 1,
+                            "column": d.range.start.column + 1,
+                            "severity": severity,
+                            "message": d.message,
+                            "source": d.source,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "diagnostics": items }))
+            }
+            "search_workspace" => {
+                let query = arguments
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if query.trim().is_empty() {
+                    Err("Missing non-empty 'query' argument".to_string())
+                } else {
+                    let matches: Vec<_> = self
+                        .search_workspace(query)
+                        .into_iter()
+                        .map(|(path, line, snippet)| {
+                            json!({
+                                "path": path.to_string_lossy().into_owned(),
+                                "line": line,
+                                "snippet": snippet,
+                            })
+                        })
+                        .collect();
+                    Ok(json!({ "query": query, "matches": matches }))
+                }
+            }
+            other => Err(format!("Unknown MCP tool: '{other}'")),
+        };
+
+        let _ = respond.send(result);
+        None
     }
 }
 

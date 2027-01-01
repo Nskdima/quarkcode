@@ -4,6 +4,7 @@ members = [
     "crates/quark-core",
     "crates/quark-syntax",
     "crates/quark-lsp",
+    "crates/quark-mcp",
     "crates/quark-plugin-api",
     "crates/quark-plugin-host",
     "crates/quark-ui",
@@ -19,6 +20,7 @@ license = "MPL-2.0"
 quark-core = { path = "crates/quark-core" }
 quark-syntax = { path = "crates/quark-syntax" }
 quark-lsp = { path = "crates/quark-lsp" }
+quark-mcp = { path = "crates/quark-mcp" }
 quark-plugin-api = { path = "crates/quark-plugin-api" }
 quark-plugin-host = { path = "crates/quark-plugin-host" }
 quark-ui = { path = "crates/quark-ui" }
@@ -47,7 +49,7 @@ tree-sitter-go = "0.23"
 tree-sitter-bash = "0.23"
 iced = { version = "0.13", features = ["canvas", "advanced", "tokio"] }
 rfd = "0.15"
-tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "process", "io-util", "sync", "macros", "time"] }
 lsp-types = "0.97"
 toml = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }

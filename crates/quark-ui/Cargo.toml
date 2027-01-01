@@ -12,6 +12,7 @@ plugins-wasm = ["quark-plugin-host/plugins-wasm"]
 quark-core.workspace = true
 quark-syntax.workspace = true
 quark-lsp.workspace = true
+quark-mcp.workspace = true
 quark-plugin-api.workspace = true
 quark-plugin-host.workspace = true
 dirs.workspace = true
